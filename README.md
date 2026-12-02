@@ -5,6 +5,7 @@ Pipeline notebooks for [Stargazer](https://github.com/StargazerBio/stargazer): p
 | Notebook | What it does |
 |---|---|
 | [`scrna/clustering-pipeline`](scrna/clustering-pipeline.py) | scRNA-seq: parallel per-sample preprocessing, then interactive Leiden clustering with side-by-side UMAPs and marker genes |
+| [`germline/tepary-bean-resequencing`](germline/tepary-bean-resequencing.py) | Tepary bean study: checked ENA reads, hard-filtered SNPs, phenotype preparation, GEMMA/EMMAX GWAS and structure-adjusted locus analysis |
 | [`germline/short-variant-discovery`](germline/short-variant-discovery.py) | GATK best practices from paired reads to a joint-called cohort VCF |
 
 ## Running a notebook
