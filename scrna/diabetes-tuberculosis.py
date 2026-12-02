@@ -575,28 +575,38 @@ def _():
 @app.cell
 def _(mo):
     where = run_location()
+    small_subset = mo.ui.checkbox(
+        label="Small subset end-to-end check (200 cells per library)"
+    )
     run_button = mo.ui.run_button(label="Download and analyze TB versus diabetes-TB")
     # Explicit opt-in for a reproducible headless run: marimo export html ... -- --run
     headless_run = mo.cli_args().get("run") in ("", True)
     mo.vstack(
         [
             where,
+            small_subset,
+            mo.md(
+                "The small check uses the same downloads (~106 MB), analysis, plots and export on 400 real cells. It does not validate the larger analysis."
+            ),
             run_button,
             mo.md(
                 "Outputs include QC, hashtag diagnostics, UMAPs, markers, immune-state expression and a downloadable results archive."
             ),
         ]
     )
-    return headless_run, run_button, where
+    return headless_run, run_button, small_subset, where
 
 
 @app.cell
-async def _(headless_run, mo, run_button, where):
+async def _(headless_run, mo, run_button, small_subset, where):
     mo.stop(
         not (run_button.value or headless_run),
         mo.md(
             "Press **Download and analyze** to start this bounded real-data analysis."
         ),
+    )
+    small_check = bool(
+        small_subset.value or mo.cli_args().get("small-check") in ("", True)
     )
     raw_assets = []
     for _accession in LIBRARIES:
@@ -605,9 +615,14 @@ async def _(headless_run, mo, run_button, where):
                 await dispatch(where, prepare_tb_library, accession=_accession)
             )
     with mo.status.spinner(title="Selecting post-QC cells and mapping the cohort"):
-        cohort_asset = await dispatch(where, prepare_tb_cohort, raw_assets=raw_assets)
+        cohort_asset = await dispatch(
+            where,
+            prepare_tb_cohort,
+            raw_assets=raw_assets,
+            cell_cap=200 if small_check else DEFAULT_CELL_CAP,
+        )
         mapped_asset = await dispatch(where, map_tb_cohort, cohort=cohort_asset)
-    return cohort_asset, mapped_asset, raw_assets
+    return cohort_asset, mapped_asset, raw_assets, small_check
 
 
 @app.cell
@@ -663,6 +678,37 @@ async def _(cohort_asset, mapped_asset, mo):
         runtime_versions,
         study_manifest,
     )
+
+
+@app.cell
+async def _(mapped, raw_assets, small_check):
+    # Opt-in E2E check: real input -> every analysis stage -> rendered export below.
+    # Headless: marimo export html diabetes-tuberculosis.py -o check.html -- --run --small-check
+    e2e_checked = False
+    if small_check:
+        assert mapped.n_obs == 400, "Expected 200 real post-QC cells per library"
+        assert mapped.obs.library.value_counts().to_dict() == {
+            key: 200 for key in LIBRARIES
+        }
+        assert sparse.issparse(mapped.X) and sparse.issparse(mapped.layers["counts"])
+        assert np.isfinite(mapped.obsm["X_umap"]).all()
+        assert mapped.obsm["X_pca"].shape == (400, 30)
+        assert mapped.obs.leiden.nunique() > 1
+        assert "rank_genes_groups" in mapped.uns
+        assert mapped.var.gene_id.is_unique
+        for _asset in raw_assets:
+            _raw = sc.read_h5ad(await _asset.fetch())
+            _cells = mapped.obs_names[mapped.obs.library == _asset.sample_id]
+            _source = _raw[_cells, mapped.var_names]
+            assert _source.obs.paper_numeric_qc_pass.all()
+            assert (_source.X != mapped[_cells].layers["counts"]).nnz == 0
+            assert (
+                mapped[_cells]
+                .obs.condition.eq(LIBRARIES[_asset.sample_id]["condition"])
+                .all()
+            )
+        e2e_checked = True
+    return (e2e_checked,)
 
 
 @app.cell
@@ -726,6 +772,7 @@ def _(
     expression,
     fractions,
     hashtag_table,
+    e2e_checked,
     mapped_asset,
     markers,
     mo,
@@ -736,6 +783,7 @@ def _(
     umap_figure,
 ):
     export_manifest = {
+        "run_kind": "small subset E2E check" if e2e_checked else "analysis",
         **study_manifest,
         "output_cid": mapped_asset.cid,
         "runtime_versions": runtime_versions,
@@ -769,6 +817,29 @@ def _(
             _figure.savefig(_image, format="png", dpi=150, bbox_inches="tight")
             _zip.writestr(f"{_name}.png", _image.getvalue())
     export_bytes = _buffer.getvalue()
+    if e2e_checked:
+        with zipfile.ZipFile(io.BytesIO(export_bytes)) as _check_zip:
+            assert _check_zip.testzip() is None
+            _export_labels = pd.read_csv(
+                io.BytesIO(_check_zip.read("cell-labels.csv")), index_col=0
+            )
+            assert _export_labels.index.tolist() == cell_labels.index.tolist()
+            _export_fractions = pd.read_csv(
+                io.BytesIO(_check_zip.read("cluster-fractions.csv"))
+            )
+            assert _export_fractions.groupby("condition").cells.sum().to_dict() == {
+                "TB": 200,
+                "Diabetes-TB": 200,
+            }
+            np.testing.assert_allclose(
+                _export_fractions.groupby("condition").fraction.sum(), [1, 1]
+            )
+            assert (
+                json.loads(_check_zip.read("manifest.json"))["output_cid"]
+                == mapped_asset.cid
+            )
+            assert _check_zip.read("umap.png").startswith(b"\x89PNG")
+            assert _check_zip.read("immune-states.png").startswith(b"\x89PNG")
     # Explicit CLI export destination; interactive users use the download below.
     _output_directory = mo.cli_args().get("output-dir")
     if _output_directory:
@@ -778,7 +849,12 @@ def _(
     mo.vstack(
         [
             mo.md(
-                "## Export\n\nDownload the result tables, cell labels, plots and provenance. The final AnnData remains stored under the output CID above."
+                (
+                    "**Small subset end-to-end check passed:** 400 real cells, original counts verified, analysis and export complete.\n\n"
+                    if e2e_checked
+                    else ""
+                )
+                + "## Export\n\nDownload the result tables, cell labels, plots and provenance. The final AnnData remains stored under the output CID above."
             ),
             mo.download(
                 export_bytes,
