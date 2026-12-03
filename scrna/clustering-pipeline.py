@@ -37,10 +37,10 @@ app = marimo.App(width="medium")
 
 with app.setup:
     import asyncio
+    from functools import partial
 
     import flyte
     import marimo as mo
-
     from stargazer import AnnData
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS
     from stargazer.images import notebook_image
@@ -63,7 +63,7 @@ with app.setup:
     pipeline_env = flyte.TaskEnvironment(
         name="scrna_pipeline",
         image=notebook_image(__file__, "stargazer-scrna-pipeline"),
-        resources=flyte.Resources(cpu=1, memory="1Gi"),
+        resources=flyte.Resources(cpu=0.25, memory="512Mi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
         depends_on=[scrna_env],
@@ -87,15 +87,14 @@ def _():
 
         A guided tour of how Stargazer wraps scanpy in a Flyte v2
         orchestrator. Pick samples from the `scrna_demo` bundle, then
-        watch the two workflows this notebook defines process them in
+        watch the complete workflow process them in
         parallel, on this machine or on the cluster:
 
         - **`preprocess`** (qc_filter → normalize → select_features →
           reduce_dimensions) runs once per sample, fanned out with
-          `asyncio.gather`.
-        - **`cluster_and_annotate`** (cluster → find_markers) re-runs
-          across all samples whenever you nudge the resolution slider —
-          preprocessing outputs are reused, only the cheap stage repeats.
+          Flyte’s bounded map.
+        - **`cluster_and_annotate`** (cluster → find_markers) consumes
+          each preprocessed sample inside the same parent workflow.
 
         Side-by-side UMAPs and a comparison table at the bottom let you
         eyeball the effect of each change across samples at once.
@@ -122,8 +121,8 @@ def _():
         [
             mo.md(
                 "## Task Catalog\n\n"
-                "Every task and workflow the Stargazer package exports. The two "
-                "workflows this notebook defines below aren't registered."
+                "Every task and workflow the Stargazer package exports. The workflow "
+                "this notebook defines below is independently importable."
             ),
             mo.ui.table(
                 _task_rows,
@@ -148,7 +147,7 @@ def _():
 
                 Choose one or more samples from the `scrna_demo` bundle.
                 The selection drives every downstream cell — the raw QC
-                peek, both workflow stages, and the side-by-side UMAPs.
+                peek, the complete workflow, and the side-by-side UMAPs.
                 If nothing is cached locally, the bundle is fetched
                 automatically on the next cell.
                 """
@@ -163,7 +162,6 @@ def _():
 async def _(sample_picker):
     """Assemble raw AnnData for every selected sample (auto-fetch on miss)."""
     import scanpy as sc
-
     from stargazer import assemble, fetch_bundle
 
     mo.stop(not sample_picker.value, mo.md("Pick at least one sample."))
@@ -265,32 +263,20 @@ def _(plt, raw_ads, raw_assets, sc):
 
 @app.cell
 def _():
-    """Section 3 — narrative for the two-workflow design."""
+    """Section 3 — one parent workflow with independently callable stages."""
     mo.md(
         """
-        ## 3. Compose Two Flyte Workflows
+        ## 3. Run the Complete Workflow
 
-        Pure scanpy is a sequence of function calls. Stargazer tasks are
-        Flyte tasks — they have caching, asset-typed I/O, and they fan
-        out. The two workflows below compose existing Stargazer tasks:
+        **`clustering_pipeline`** owns preprocessing through marker discovery
+        for every selected sample. Its independently runnable stages are
+        `preprocess` (QC, normalization, features and dimensions) and
+        `cluster_and_annotate` (Leiden clusters and markers).
 
-        - **`preprocess`** — qc_filter → normalize → select_features →
-          reduce_dimensions. Expensive (PCA, neighbors, UMAP) so we only
-          want to run it once per sample.
-        - **`cluster_and_annotate`** — cluster → find_markers. Cheap,
-          parameter-sensitive, and the only thing that needs to re-run
-          when you tweak the Leiden resolution.
-
-        Splitting the pipeline this way lets the cheap stage be
-        interactive while reusing the expensive stage's outputs. Both
-        workflows fan out across the picked samples with
-        `asyncio.gather`, so multiple samples run concurrently.
-
-        They're defined as the notebook's own functions, not inside a
-        cell, so a cluster can import them. Set where they run here:
-        **On this machine** runs them in the notebook's process, and
-        **On the cluster** submits one run per sample and stage and
-        waits for them.
+        Flyte's bounded map runs up to two samples per stage. The workflow
+        and its tasks are importable functions, so the cluster can continue
+        the analysis when the notebook disconnects. **On this machine** runs
+        it in this process; **On the cluster** submits one complete run.
         """
     )
 
@@ -311,6 +297,20 @@ async def cluster_and_annotate(reduced: AnnData, resolution: float) -> AnnData:
     """Leiden clustering followed by marker gene identification."""
     clustered = await cluster(adata=reduced, resolution=resolution)
     return await find_markers(adata=clustered)
+
+
+@app.function
+@pipeline_env.task
+async def clustering_pipeline(raw_assets: list[AnnData], max_pct_mt: float, n_top_genes: int, resolution: float) -> list[AnnData]:
+    """Preprocess and cluster every sample under one remote parent execution."""
+    reduced = [asset async for asset in flyte.map.aio(
+        partial(preprocess, max_pct_mt=max_pct_mt, n_top_genes=n_top_genes),
+        raw_assets, concurrency=2, return_exceptions=False,
+    )]
+    return [asset async for asset in flyte.map.aio(
+        partial(cluster_and_annotate, resolution=resolution),
+        reduced, concurrency=2, return_exceptions=False,
+    )]
 
 
 @app.cell
@@ -336,11 +336,11 @@ def _():
         [
             mo.md(
                 """
-                ## 4. Run `preprocess` in Parallel
+                ## 4. Configure the workflow
 
                 These two parameters feed the expensive stage. Adjusting
-                either re-runs `preprocess` for every selected sample;
-                changing only the resolution further down does not.
+                either starts one workflow covering the selected samples;
+                the resolution below is another input to the same workflow.
                 """
             ),
             mo.hstack([max_mt_slider, n_genes_slider], justify="start"),
@@ -350,36 +350,8 @@ def _():
 
 
 @app.cell
-async def _(dispatch, max_mt_slider, n_genes_slider, raw_assets, where):
-    """Fan out preprocess across selected samples with asyncio.gather."""
-    with mo.status.spinner(
-        title=f"Preprocessing {len(raw_assets)} sample(s) in parallel..."
-    ):
-        reduced_assets = list(
-            await asyncio.gather(
-                *[
-                    dispatch(
-                        where,
-                        preprocess,
-                        raw=_r,
-                        max_pct_mt=max_mt_slider.value,
-                        n_top_genes=n_genes_slider.value,
-                    )
-                    for _r in raw_assets
-                ]
-            )
-        )
-
-    mo.md(
-        "Preprocessed: "
-        + ", ".join(f"**{_a.sample_id}** ({_a.n_obs:,} cells)" for _a in reduced_assets)
-    )
-    return (reduced_assets,)
-
-
-@app.cell
 def _():
-    """Section 5 — clustering parameter (drives the cheap stage)."""
+    """Section 5 — the workflow’s clustering parameter."""
     resolution_slider = mo.ui.slider(
         start=0.1, stop=2.0, step=0.1, value=0.5, label="Leiden resolution"
     )
@@ -389,9 +361,8 @@ def _():
                 """
                 ## 5. Tune Clustering Across Samples
 
-                Move the slider — only `cluster_and_annotate` re-runs, in
-                parallel across all selected samples. The expensive
-                `preprocess` outputs above are reused as inputs.
+                Move the slider to run the complete workflow with another resolution.
+                The parent workflow owns every processing step.
                 """
             ),
             resolution_slider,
@@ -401,23 +372,13 @@ def _():
 
 
 @app.cell
-async def _(dispatch, reduced_assets, resolution_slider, sc, where):
-    """Fan out cluster + find_markers across samples."""
-    with mo.status.spinner(
-        title=f"Clustering {len(reduced_assets)} sample(s) in parallel..."
-    ):
-        annotated_assets = list(
-            await asyncio.gather(
-                *[
-                    dispatch(
-                        where,
-                        cluster_and_annotate,
-                        reduced=_r,
-                        resolution=resolution_slider.value,
-                    )
-                    for _r in reduced_assets
-                ]
-            )
+async def _(dispatch, raw_assets, max_mt_slider, n_genes_slider, resolution_slider, sc, where):
+    """Submit one parent workflow; all sample fan-out happens on the cluster."""
+    with mo.status.spinner(title=f"Running clustering workflow for {len(raw_assets)} samples"):
+        annotated_assets = await dispatch(
+            where, clustering_pipeline, raw_assets=raw_assets,
+            max_pct_mt=max_mt_slider.value, n_top_genes=n_genes_slider.value,
+            resolution=resolution_slider.value,
         )
 
     annotated_ads = []
