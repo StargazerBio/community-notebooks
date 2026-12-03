@@ -1,5 +1,5 @@
 # Every push and PR checks the repo's layout and catalog (ci/check_layout.py).
-# It reports; nothing is gated on it.
+# A PR into main needs the `layout` job to pass.
 name: Notebooks
 on:
   pull_request:
