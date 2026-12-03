@@ -37,7 +37,7 @@ with app.setup:
 
     main_name = "pr flow probe"
 
-    main_description = ""
+    main_description = "Probe v2 description"
     main_env = notebook_env.clone_with(
         name="notebook", resources=flyte.Resources(cpu=2, memory="4Gi")
     )
