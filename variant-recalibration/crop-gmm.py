@@ -56,6 +56,7 @@ with app.setup:
 
     import flyte
     import marimo as mo
+
     from stargazer import (
         R1,
         R2,
@@ -185,16 +186,6 @@ with app.setup:
             indel_level=99.5,
         ),
     }
-    # Orchestration waits for child tasks; it must leave their CPU and memory available.
-    workflow_env = flyte.TaskEnvironment(
-        name="crop-workflow",
-        image=crop_env.image,
-        resources=flyte.Resources(cpu=0.25, memory="512Mi"),
-        env_vars=STARGAZER_ENV_VARS,
-        secrets=STARGAZER_SECRETS,
-        depends_on=[crop_env],
-    )
-
 
 
 @app.function
@@ -255,7 +246,7 @@ async def fastp_trim(r1: R1, r2: R2) -> tuple[R1, R2]:
 
 
 @app.function
-@workflow_env.task
+@crop_env.task
 async def preprocess_crop_sample(
     ref: Reference,
     sample_id: str,
@@ -579,7 +570,7 @@ def contig_shards(fai_text: str, scatter_count: int) -> list[list[str]]:
 
 
 @app.function
-@workflow_env.task(cache="disable")
+@crop_env.task(cache="disable")
 async def crop_variant_discovery(
     build: str,
     sample_ids: list[str],
@@ -753,6 +744,7 @@ def _():
            output.
         """
     )
+    return
 
 
 @app.cell
@@ -1033,6 +1025,7 @@ async def _(final_vcf):
             mo.ui.table(_rows, selection=None),
         ]
     )
+    return
 
 
 @app.cell
@@ -1064,6 +1057,7 @@ async def _(final_vcf):
             ),
         ]
     )
+    return
 
 
 if __name__ == "__main__":
