@@ -37,7 +37,7 @@ with app.setup:
 
     main_name = "sync-check-cf59"
 
-    main_description = ""
+    main_description = "local edit one"
     main_env = notebook_env.clone_with(
         name="notebook", resources=flyte.Resources(cpu=2, memory="4Gi")
     )
