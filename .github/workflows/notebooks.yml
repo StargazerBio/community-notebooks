@@ -1,4 +1,4 @@
-# Every push and PR checks the repo's layout and catalog (ci/check_layout.py).
+# Check notebook layout and catalog without importing or executing notebooks.
 # A PR into main needs the `layout` job to pass.
 name: Notebooks
 on:
