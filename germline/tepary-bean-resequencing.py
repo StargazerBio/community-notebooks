@@ -90,13 +90,13 @@ with app.setup:
     tepary_env = flyte.TaskEnvironment(
         name="tepary",
         image=notebook_image(__file__, "stargazer-tepary"),
-        resources=flyte.Resources(cpu=2, memory="8Gi", disk="30Gi"),
+        resources=flyte.Resources(cpu=2, memory="4Gi", disk="30Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
     sample_env = tepary_env.clone_with(
         name="tepary-sample",
-        resources=flyte.Resources(cpu=4, memory="24Gi", disk="100Gi"),
+        resources=flyte.Resources(cpu=4, memory="20Gi", disk="100Gi"),
     )
     cohort_env = tepary_env.clone_with(
         name="tepary-cohort",
@@ -349,7 +349,8 @@ async def prepare_tepary_reference() -> Reference:
     samtools, GATK and BWA, and stores the FASTA and every companion as
     assets. Its cache is disabled because it resolves by name from the store,
     which its (empty) inputs don't capture. It runs in `tepary_env`: one CPU
-    class and a small disk, since the reference is about 0.5 GB.
+    class and a small disk, since the reference is about 0.5 GB (peak 1.5 GiB
+    indexing it).
     """
     stored = await Reference.find(required=False, build=BUILD, source_md5=REFERENCE_MD5)
     if stored and len(await assemble(companion_of=stored.cid)) == 7:
@@ -516,7 +517,7 @@ async def call_tepary_sample(
     Its output is fixed by its inputs, so Flyte's cache is on: re-running with
     the same reference, run and interval reuses the result. It runs in
     `sample_env`: 4 CPUs for the threaded tools, and memory for samtools'
-    sort buffers and a 16 GB GATK heap.
+    sort buffers and a 16 GB GATK heap (the default run peaked at 11.9 GiB).
     """
     output = temp_dir()
     rid = row["run_accession"]
