@@ -59,7 +59,7 @@ with app.setup:
     from stargazer.tasks.scrna.env import scrna_env
     from stargazer.utils import temp_dir
 
-    main_name = "SLE ABC B-cell subsets"
+    main_name = "SLE ABC subsets"
     main_description = (
         "Six human donors: B-cell map, ABC candidates and CD68/NKG7/AREG evidence."
     )
