@@ -64,7 +64,6 @@ with app.setup:
 
     import flyte
     import marimo as mo
-
     from stargazer import R1, R2, Alignment, Reference, Variants, assemble
     from stargazer.assets import (
         AlignerIndex,
@@ -421,27 +420,36 @@ async def store_variants(
 
 
 @app.function
-def validate_interval(ref_path: Path, interval: str) -> None:
-    """Check a calling interval (blank, `Chr08` or `Chr08:1-1000000`) against the reference.
+def resolve_interval(ref_path: Path, interval: str) -> str:
+    """Check a calling interval (blank, `Chr08` or `Chr08:1-1000000`) and name its contig in full.
 
     The contig names and lengths come from the reference's .fai, which
-    `Reference.fetch()` places beside the FASTA. A blank interval means the
-    whole reference.
+    `Reference.fetch()` places beside the FASTA. The reference's contigs carry
+    an assembly prefix (`phaac.Frijol_Bayo.gnm1.Chr08`); a short name such as
+    `Chr08` resolves to the one contig that ends in it. A blank interval means
+    the whole reference.
     """
     if not interval:
-        return
+        return interval
     contigs = {
         f[0]: int(f[1])
         for line in Path(str(ref_path) + ".fai").read_text().splitlines()
         if (f := line.split("\t"))
     }
     match = re.fullmatch(r"([^:]+)(?::([0-9]+)-([0-9]+))?", interval)
-    if not match or match[1] not in contigs:
+    names = (
+        [n for n in contigs if n == match[1] or n.endswith("." + match[1])]
+        if match
+        else []
+    )
+    if len(names) != 1:
         raise ValueError(
             "Interval must use a contig in this reference, e.g. Chr08:1-1000000."
         )
-    if match[2] and not 1 <= int(match[2]) <= int(match[3]) <= contigs[match[1]]:
+    name = names[0]
+    if match[2] and not 1 <= int(match[2]) <= int(match[3]) <= contigs[name]:
         raise ValueError("Interval coordinates must lie within the reference contig.")
+    return name + interval[len(match[1]) :]
 
 
 @app.function
@@ -513,7 +521,7 @@ async def call_tepary_sample(
     output = temp_dir()
     rid = row["run_accession"]
     ref_path = await ref.fetch()
-    validate_interval(ref_path, interval)
+    interval = resolve_interval(ref_path, interval)
     raw1, raw2, raw_paths, reads_source = await resolve_reads(row, output)
     clean = [output / f"clean_{mate}.fastq.gz" for mate in (1, 2)]
     await run(
