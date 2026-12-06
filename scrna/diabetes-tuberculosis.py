@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "stargazer-bio>=2026.11.30", "marimo",
+#   "stargazer-bio>=2026.11.30", "marimo", "flyte==2.15.1",
 #   "scanpy==1.12.6", "anndata==0.13.5", "numpy==2.5.5",
 #   "pandas==3.1.2", "scipy==1.18.1", "matplotlib==3.11.2",
 #   "igraph==1.0.0",
