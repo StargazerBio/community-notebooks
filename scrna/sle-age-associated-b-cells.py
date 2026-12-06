@@ -77,13 +77,13 @@ with app.setup:
         secrets=STARGAZER_SECRETS,
     )
     fetch_env = abc_env.clone_with(
-        name="sle-abc-fetch", resources=flyte.Resources(cpu=1, memory="4Gi")
+        name="sle-abc-fetch", resources=flyte.Resources(cpu=1, memory="2Gi")
     )
     cohort_env = abc_env.clone_with(
-        name="sle-abc-cohort", resources=flyte.Resources(cpu=2, memory="8Gi")
+        name="sle-abc-cohort", resources=flyte.Resources(cpu=1, memory="3Gi")
     )
     embed_env = abc_env.clone_with(
-        name="sle-abc-embed", resources=flyte.Resources(cpu=2, memory="8Gi")
+        name="sle-abc-embed", resources=flyte.Resources(cpu=2, memory="4Gi")
     )
     select_env = abc_env.clone_with(
         name="sle-abc-select", resources=flyte.Resources(cpu=1, memory="4Gi")
