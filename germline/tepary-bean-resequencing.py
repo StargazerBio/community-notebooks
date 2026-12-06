@@ -113,7 +113,14 @@ with app.setup:
         depends_on=[tepary_env, sample_env, cohort_env],
     )
     BUILD = "Frijol_Bayo.gnm1.QH8L"
-    USER_AGENT = "stargazer-community-notebooks/tepary-bean-resequencing"
+
+    # LegumeInfo's host answers Python's default User-Agent with a 403, so
+    # every download here, in the kernel and in task pods, names itself.
+    _opener = urllib.request.build_opener()
+    _opener.addheaders = [
+        ("User-Agent", "stargazer-community-notebooks/tepary-bean-resequencing")
+    ]
+    urllib.request.install_opener(_opener)
     REFERENCE_URL = (
         "https://data.legumeinfo.org/Phaseolus/acutifolius/genomes/"
         "Frijol_Bayo.gnm1.QH8L/phaac.Frijol_Bayo.gnm1.QH8L.genome_main.fna.gz"
@@ -283,14 +290,12 @@ def download_checked(url: str, destination: Path, md5: str) -> None:
     """Download `url` to `destination` and check the whole file against its published MD5.
 
     A mismatch deletes the partial file and raises, so unverified bytes are
-    never stored as an asset. The request names itself with a User-Agent,
-    since LegumeInfo's host refuses Python's default one with a 403.
+    never stored as an asset.
     """
     digest = hashlib.md5()
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with (
-            urllib.request.urlopen(request, timeout=120) as source,
+            urllib.request.urlopen(url, timeout=120) as source,
             destination.open("wb") as target,
         ):
             while block := source.read(1024 * 1024):
