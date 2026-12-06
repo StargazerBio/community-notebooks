@@ -43,7 +43,7 @@ inputs you supply and nothing in it is simulated.
 
 import marimo
 
-__generated_with = "0.25.2"
+__generated_with = "0.26.1"
 app = marimo.App(width="medium")
 
 with app.setup:
