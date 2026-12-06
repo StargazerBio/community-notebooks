@@ -2,9 +2,9 @@
 # requires-python = ">=3.14"
 # dependencies = [
 #   "stargazer-bio>=2026.11.30", "marimo",
-#   "scanpy>=1.12,<1.13", "anndata>=0.12.10,<0.14", "numpy>=2,<3",
-#   "pandas>=2.2,<4", "scipy>=1.15,<2", "matplotlib>=3.10,<4",
-#   "igraph>=1,<2",
+#   "scanpy==1.12.6", "anndata==0.13.5", "numpy==2.5.5",
+#   "pandas==3.1.2", "scipy==1.18.1", "matplotlib==3.11.2",
+#   "igraph==1.0.0",
 # ]
 #
 # [tool.pixi.dependencies]
@@ -24,11 +24,13 @@ __generated_with = "0.25.2"
 app = marimo.App(width="medium")
 
 with app.setup:
+    import asyncio
     import hashlib
     import importlib.metadata
     import io
     import json
     import os
+    import resource
     import zipfile
     from pathlib import Path
 
@@ -41,7 +43,7 @@ with app.setup:
     import scanpy as sc
     from scipy import sparse
     from stargazer import AnnData
-    from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS
+    from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS, logger
     from stargazer.images import notebook_image
     from stargazer.notebooks.ui import dispatch, run_location
     from stargazer.tasks.scrna import (
@@ -58,13 +60,40 @@ with app.setup:
     main_description = (
         "TB versus diabetes-TB: real lung counts, clusters and immune-state summaries."
     )
-    dm_tb_env = flyte.TaskEnvironment(
-        name="diabetes-tb",
-        image=notebook_image(__file__, "stargazer-diabetes-tb"),
+    # Task environments, one per role. Every pod imports this notebook from the
+    # image built from the header above; the SDK's scRNA tasks the analysis
+    # calls run on their own `scrna_env`, which `depends_on` deploys with them.
+    # Resources are the measured peaks on the default subset, with headroom.
+    tb_image = notebook_image(__file__, "stargazer-diabetes-tb")
+    tb_library_env = flyte.TaskEnvironment(
+        name="diabetes-tb-library",
+        image=tb_image,
         resources=flyte.Resources(cpu=2, memory="6Gi", disk="8Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
+    )
+    tb_cohort_env = flyte.TaskEnvironment(
+        name="diabetes-tb-cohort",
+        image=tb_image,
+        resources=flyte.Resources(cpu=2, memory="6Gi", disk="8Gi"),
+        env_vars=STARGAZER_ENV_VARS,
+        secrets=STARGAZER_SECRETS,
+    )
+    tb_map_env = flyte.TaskEnvironment(
+        name="diabetes-tb-map",
+        image=tb_image,
+        resources=flyte.Resources(cpu=1, memory="1Gi"),
+        env_vars=STARGAZER_ENV_VARS,
+        secrets=STARGAZER_SECRETS,
         depends_on=[scrna_env],
+    )
+    tb_run_env = flyte.TaskEnvironment(
+        name="diabetes-tb-run",
+        image=tb_image,
+        resources=flyte.Resources(cpu=1, memory="1Gi"),
+        env_vars=STARGAZER_ENV_VARS,
+        secrets=STARGAZER_SECRETS,
+        depends_on=[tb_library_env, tb_cohort_env, tb_map_env],
     )
     LIBRARIES = {
         "GSM8587221": {"prefix": "S1", "condition": "TB"},
@@ -319,11 +348,35 @@ def bounded_indices(cell_ids, cap: int, seed: int) -> np.ndarray:
 
 
 @app.function
-@dm_tb_env.task(cache="disable")
+def peak_memory_mib() -> int:
+    """This process's peak resident memory in MiB (Linux reports KiB)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+
+
+@app.function
+@tb_library_env.task(cache="disable")
 async def prepare_tb_library(accession: str) -> AnnData:
-    """Acquire exact pinned inputs and store the complete RNA-plus-HTO audit."""
+    """Resolve one library's raw RNA-plus-hashtag counts as a stored AnnData.
+
+    Looks the library up in the asset store by sample ID (`stage="raw"`,
+    mouse) and returns it untouched when present, so nothing is downloaded. Only
+    a missing library is fetched from GEO (three pinned files, checked by size
+    and SHA256), parsed with its original feature IDs and barcodes, audited for
+    the four hashtag channels, flagged against the authors' numeric QC limits
+    and stored as a new `AnnData` asset. Cache is disabled because the output
+    depends on what the store holds, not only on the accession. Runs on
+    `tb_library_env` (2 CPU, 6 GiB): the Matrix Market file is decompressed and
+    parsed in memory.
+    """
     if accession not in LIBRARIES:
         raise ValueError(f"Not a selected TB/diabetes-TB library: {accession}")
+    stored = await AnnData.find(
+        required=False, sample_id=accession, stage="raw", organism="mouse"
+    )
+    if stored is not None:
+        logger.info(f"{accession}: found in the asset store {stored.cid}, no download")
+        return stored
+    logger.info(f"{accession}: not in the asset store, downloading from GEO")
     directory = Path(os.environ["STARGAZER_LOCAL"]) / "geo" / "GSE280089"
     provenance = []
     for suffix, (size, digest) in INPUTS[accession].items():
@@ -338,7 +391,7 @@ async def prepare_tb_library(accession: str) -> AnnData:
     )
     out = temp_dir() / f"{accession}.h5ad"
     counts.write_h5ad(out, compression="gzip")
-    return await AnnData.store(
+    stored = await AnnData.store(
         out,
         sample_id=accession,
         organism="mouse",
@@ -346,14 +399,28 @@ async def prepare_tb_library(accession: str) -> AnnData:
         n_obs=counts.n_obs,
         n_vars=counts.n_vars,
     )
+    logger.info(
+        f"{accession}: stored {stored.cid}, peak memory {peak_memory_mib()} MiB"
+    )
+    return stored
 
 
 @app.function
-@dm_tb_env.task(cache="disable")
+@tb_cohort_env.task(cache="auto")
 async def prepare_tb_cohort(
     raw_assets: list[AnnData], cell_cap: int = DEFAULT_CELL_CAP
 ) -> AnnData:
-    """Select post-QC cells per pooled library and preserve the input audit."""
+    """Select post-QC cells per library, merge them and keep the input audit.
+
+    Takes the two raw library assets, keeps cells passing the authors' strict
+    numeric QC, then at most `cell_cap` per library by an order-invariant hash
+    of seed and cell name, and drops genes seen in fewer than three selected
+    cells. QC retention, hashtag audit counts, the input CIDs and the
+    deviations ride along in the cohort's `study_manifest_json`; the cohort is
+    stored as a `qc_filtered` `AnnData`. Cached: its output is fixed by the
+    asset inputs and `cell_cap`. Runs on `tb_cohort_env` (2 CPU, 6 GiB): both
+    full raw libraries are held in memory at once.
+    """
     if len(raw_assets) != 2 or {a.sample_id for a in raw_assets} != set(LIBRARIES):
         raise ValueError("Both exact TB and diabetes-TB libraries are required")
     selected = []
@@ -439,7 +506,7 @@ async def prepare_tb_cohort(
     )
     out = temp_dir() / "diabetes-tb-cohort.h5ad"
     cohort.write_h5ad(out, compression="gzip")
-    return await AnnData.store(
+    stored = await AnnData.store(
         out,
         sample_id="GSE280089-TB-DMTB",
         organism="mouse",
@@ -447,12 +514,23 @@ async def prepare_tb_cohort(
         n_obs=cohort.n_obs,
         n_vars=cohort.n_vars,
     )
+    logger.info(f"cohort: stored {stored.cid}, peak memory {peak_memory_mib()} MiB")
+    return stored
 
 
 @app.function
-@dm_tb_env.task(cache="disable")
+@tb_map_env.task(cache="auto")
 async def map_tb_cohort(cohort: AnnData) -> AnnData:
-    """Compose the public SDK's normalization, graph, clustering and markers."""
+    """Normalize, select genes, embed, cluster and rank markers with the SDK.
+
+    Calls the public scRNA tasks in order on the cohort: `normalize`
+    (Scanpy default target, then log1p), `select_features` (2,000 variable
+    genes, chosen within each library), `reduce_dimensions` (30 PCs, 15
+    neighbors, UMAP), `cluster` (Leiden, resolution 0.75) and `find_markers`.
+    Each runs as its own task on `scrna_env`, so this one only waits and needs
+    little memory (`tb_map_env`, 1 CPU, 1 GiB). Cached: its output is fixed by
+    the cohort asset.
+    """
     normalized = await normalize(adata=cohort)
     featured = await select_features(
         adata=normalized, n_top_genes=2000, batch_key="library"
@@ -460,6 +538,28 @@ async def map_tb_cohort(cohort: AnnData) -> AnnData:
     reduced = await reduce_dimensions(adata=featured, n_pcs=30, n_neighbors=15)
     clustered = await cluster(adata=reduced, resolution=0.75)
     return await find_markers(adata=clustered)
+
+
+@app.function
+@tb_run_env.task(cache="disable")
+async def analyze_tb(cell_cap: int = DEFAULT_CELL_CAP) -> AnnData:
+    """The whole analysis as one run: libraries, cohort, then the cluster map.
+
+    The parent workflow the notebook submits. Both libraries resolve in
+    parallel (`prepare_tb_library`: store first, GEO only for a missing one),
+    `prepare_tb_cohort` selects the cells, and `map_tb_cohort` builds the
+    embedding, clusters and markers, returned as the result asset. The
+    intermediate assets stay in the store and are listed in the result's
+    manifest. Cache is disabled: the libraries resolve from the store by name,
+    so its inputs don't capture what it will do; its cacheable children skip
+    work whose inputs haven't changed. Runs on `tb_run_env` (1 CPU, 1 GiB),
+    small so the children's pods fit beside it.
+    """
+    raw_assets = await asyncio.gather(
+        *(prepare_tb_library(accession=accession) for accession in LIBRARIES)
+    )
+    cohort = await prepare_tb_cohort(raw_assets=list(raw_assets), cell_cap=cell_cap)
+    return await map_tb_cohort(cohort=cohort)
 
 
 @app.function
@@ -556,11 +656,13 @@ def _():
     infection. This notebook compares **TB with diabetes-TB**, leaving the
     healthy and diabetes-only arms outside its scope.
 
-    It downloads **105,966,703 bytes (~106 MB)** in six pinned files and keeps
-    at most **8,000 cells per library after numeric QC**. Memory estimate:
-    6-12 GB locally; task environments request 6 GiB. Processing is serial.
-    Counts use the mouse mm10-2020-A Flex probe annotation; no FASTQ or reference
-    download is needed. GEO released these inputs on 31 October 2026.
+    It looks each library up in the asset store first and downloads only a
+    missing one: **105,966,703 bytes (~106 MB)** in six pinned files for both.
+    It keeps at most **8,000 cells per library after numeric QC**. The whole
+    analysis is one run (`analyze_tb`): the two libraries resolve in parallel,
+    then cohort selection, then the SDK's normalization, graph, clustering and
+    markers. Counts use the mouse mm10-2020-A Flex probe annotation; no FASTQ or
+    reference download is needed. GEO released these inputs on 31 October 2026.
 
     Methods here follow GEO and the authors' [public analysis scripts](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq).
     Complete v4 full text was inaccessible during authoring. This independently
@@ -574,6 +676,7 @@ def _():
 
 @app.cell
 def _(mo):
+    # Where runs go: "On the cluster" submits the analysis as a Flyte run.
     where = run_location()
     small_subset = mo.ui.checkbox(
         label="Small subset end-to-end check (200 cells per library)"
@@ -599,6 +702,14 @@ def _(mo):
 
 @app.cell
 async def _(headless_run, mo, run_button, small_subset, where):
+    """Submit the analysis and wait for its result asset.
+
+    `analyze_tb` is the one Flyte task this notebook submits; it calls the
+    library, cohort and mapping tasks itself. `dispatch()` keys the run on the
+    task, this notebook's code and `cell_cap`, so re-running this cell on the
+    cluster attaches to the run in flight or finished, and recovers a failed
+    one, instead of submitting another.
+    """
     mo.stop(
         not (run_button.value or headless_run),
         mo.md(
@@ -608,25 +719,17 @@ async def _(headless_run, mo, run_button, small_subset, where):
     small_check = bool(
         small_subset.value or mo.cli_args().get("small-check") in ("", True)
     )
-    raw_assets = []
-    for _accession in LIBRARIES:
-        with mo.status.spinner(title=f"Preparing {_accession}"):
-            raw_assets.append(
-                await dispatch(where, prepare_tb_library, accession=_accession)
-            )
-    with mo.status.spinner(title="Selecting post-QC cells and mapping the cohort"):
-        cohort_asset = await dispatch(
+    with mo.status.spinner(title="Resolving libraries, selecting cells and mapping"):
+        mapped_asset = await dispatch(
             where,
-            prepare_tb_cohort,
-            raw_assets=raw_assets,
+            analyze_tb,
             cell_cap=200 if small_check else DEFAULT_CELL_CAP,
         )
-        mapped_asset = await dispatch(where, map_tb_cohort, cohort=cohort_asset)
-    return cohort_asset, mapped_asset, raw_assets, small_check
+    return mapped_asset, small_check
 
 
 @app.cell
-async def _(cohort_asset, mapped_asset, mo):
+async def _(mapped_asset, mo):
     mapped = sc.read_h5ad(await mapped_asset.fetch())
     study_manifest = json.loads(mapped.uns["study_manifest_json"])
     fractions, expression, coverage, markers, cell_labels = summarize_tb(mapped)
@@ -659,7 +762,10 @@ async def _(cohort_asset, mapped_asset, mo):
             mo.md("### Stored analysis assets"),
             mo.ui.table(
                 [
-                    {"stage": "selected counts", "cid": cohort_asset.cid},
+                    *(
+                        {"stage": f"raw counts {item['library']}", "cid": item["cid"]}
+                        for item in study_manifest["inputs"]
+                    ),
                     {"stage": "clusters and markers", "cid": mapped_asset.cid},
                 ],
                 selection=None,
@@ -681,7 +787,7 @@ async def _(cohort_asset, mapped_asset, mo):
 
 
 @app.cell
-async def _(mapped, raw_assets, small_check):
+async def _(mapped, small_check, study_manifest):
     # Opt-in E2E check: real input -> every analysis stage -> rendered export below.
     # Headless: marimo export html diabetes-tuberculosis.py -o check.html -- --run --small-check
     e2e_checked = False
@@ -696,16 +802,20 @@ async def _(mapped, raw_assets, small_check):
         assert mapped.obs.leiden.nunique() > 1
         assert "rank_genes_groups" in mapped.uns
         assert mapped.var.gene_id.is_unique
-        for _asset in raw_assets:
+        for _library in LIBRARIES:
+            _asset = await AnnData.find(sample_id=_library, stage="raw")
+            assert _asset.cid == next(
+                item["cid"]
+                for item in study_manifest["inputs"]
+                if item["library"] == _library
+            )
             _raw = sc.read_h5ad(await _asset.fetch())
-            _cells = mapped.obs_names[mapped.obs.library == _asset.sample_id]
+            _cells = mapped.obs_names[mapped.obs.library == _library]
             _source = _raw[_cells, mapped.var_names]
             assert _source.obs.paper_numeric_qc_pass.all()
             assert (_source.X != mapped[_cells].layers["counts"]).nnz == 0
             assert (
-                mapped[_cells]
-                .obs.condition.eq(LIBRARIES[_asset.sample_id]["condition"])
-                .all()
+                mapped[_cells].obs.condition.eq(LIBRARIES[_library]["condition"]).all()
             )
         e2e_checked = True
     return (e2e_checked,)
@@ -766,6 +876,117 @@ def _(coverage, expression, fractions, markers, mo):
 
 
 @app.cell
+def _(expression, mo, study_manifest):
+    """Set this analysis beside what the paper reports.
+
+    The paper's full text could not be retrieved, so its numbers come from the
+    v4 title and abstract (qualitative directions only), the GEO series record
+    (design) and the authors' public scripts (QC limits and clustering
+    parameters). No figure or table value is quoted. Each direction below is the
+    descriptive difference in this notebook's two pooled libraries (TB minus
+    diabetes-TB, fraction of T-cell candidate cells detecting the genes), with
+    no test behind it.
+    """
+
+    def _detected(panel, gene=None):
+        _rows = expression[
+            (expression.panel == panel)
+            & (expression.scope == "T-cell candidate gate")
+            & ((expression.gene == gene) if gene else True)
+        ]
+        _mean = _rows.groupby("condition").fraction_detected.mean()
+        return _mean.get("TB", np.nan), _mean.get("Diabetes-TB", np.nan)
+
+    def _row(claim, source, panel, gene=None, higher_in_dmtb=True):
+        _tb, _dmtb = _detected(panel, gene)
+        _delta = _dmtb - _tb
+        if np.isnan(_delta):
+            _verdict = "not measurable here"
+        elif (_delta > 0) == higher_in_dmtb:
+            _verdict = "same direction"
+        else:
+            _verdict = "opposite direction"
+        return {
+            "paper reports (diabetes-TB vs TB)": claim,
+            "source": source,
+            "TB": round(_tb, 3),
+            "Diabetes-TB": round(_dmtb, 3),
+            "this notebook": _verdict,
+        }
+
+    _comparison = pd.DataFrame(
+        [
+            _row(
+                "Fewer Th1 cells",
+                "v4 abstract",
+                "Th1-associated",
+                higher_in_dmtb=False,
+            ),
+            _row(
+                "Reduced type-II interferon",
+                "v4 title and abstract",
+                "Th1-associated",
+                gene="Ifng",
+                higher_in_dmtb=False,
+            ),
+            _row(
+                "Elevated Th17 responses",
+                "v4 title",
+                "Th17-associated",
+                higher_in_dmtb=True,
+            ),
+            _row(
+                "Increased IL-16 signaling",
+                "v4 abstract",
+                "IL16 expression",
+                higher_in_dmtb=True,
+            ),
+        ]
+    )
+    _limits = study_manifest["numeric_qc"]
+    mo.vstack(
+        [
+            mo.md(
+                f"""
+                ## Comparison with the paper
+
+                **Directions.** The columns are the mean fraction of T-cell
+                candidate cells detecting the panel's genes in each pooled
+                library. They describe two pools, not mice, and carry no test;
+                a matching direction is consistent with the paper's claim,
+                not a reproduction of it. The paper's Th1 and Th17 populations
+                come from its own annotation and integration, which this
+                notebook does not repeat; Il16 expression is not CellChat
+                signaling.
+
+                **Design.** The GEO series record describes four conditions with
+                four hashtag-pooled biological replicates each (measured, GEO).
+                This notebook reads two of the pooled libraries (TB and
+                diabetes-TB), with the hashtag channels audited but not resolved
+                into mice.
+
+                **Settings.** The author scripts filter cells at
+                {_limits["genes_gt"]} < genes < {_limits["genes_lt"]},
+                {_limits["counts_gt"]} < counts < {_limits["counts_lt"]} and
+                mitochondrial fraction < {_limits["mt_pct_lt"]}%, then use 2,000 variable genes,
+                30 PCs and clustering resolution 0.75 (measured, script text).
+                This notebook applies the same limits and values; it differs in
+                normalization, integration and doublet handling (deviations table
+                above).
+
+                **Not comparable.** Cell and cluster counts, M1 macrophage
+                fractions, TNF-response and pathway results are reported in
+                paper figures this notebook could not read, and it runs no
+                annotation, CellChat, SCENIC or GSEA, so none is compared.
+                """
+            ),
+            mo.ui.table(_comparison, selection=None),
+        ]
+    )
+    return
+
+
+@app.cell
 def _(
     cell_labels,
     coverage,
@@ -796,7 +1017,7 @@ def _(
             "integration": "none",
             "scanpy_default_random_state": 0,
         },
-        "task_versions": "Local execution uses the notebook runtime; remote SDK task images may differ. Pin notebook commit and images for repeat runs.",
+        "task_versions": "Notebook tasks run on an image built from this notebook's header; the SDK's scRNA tasks on the SDK's scrna image. runtime_versions lists the notebook kernel's packages.",
     }
     _buffer = io.BytesIO()
     with zipfile.ZipFile(_buffer, "w", compression=zipfile.ZIP_DEFLATED) as _zip:
@@ -864,6 +1085,42 @@ def _(
         ]
     )
     return export_bytes, export_manifest
+
+
+@app.cell
+def _(mapped_asset, mo, runtime_versions, small_check):
+    """Attribution, provenance and the versions this run used."""
+    _versions = ", ".join(f"{k} {v}" for k, v in runtime_versions.items())
+    mo.md(
+        f"""
+        ## Attribution and provenance
+
+        **Paper.** Chaudhary S, Sravya M, Pahwa F, Sureshkumar V, Singh P,
+        Chaturvedi S, Mohanty D, Dash D, Nanda RK. *Single-cell profiling of the
+        lung immune cells of diabetes-tuberculosis comorbidity reveals reduced
+        type-II interferon and elevated Th17 responses.* bioRxiv, version 4
+        (posted 29 November 2026).
+        [doi:10.1101/2024.10.24.619799](https://doi.org/10.1101/2024.10.24.619799).
+        License: CC BY-NC-ND (bioRxiv).
+
+        **Data.** [GSE280089](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE280089)
+        (NCBI GEO, BioProject PRJNA1176186), samples GSM8587221 (TB) and
+        GSM8587224 (diabetes-TB), public and read under GEO's open-access
+        terms; six files pinned by size and SHA256 above.
+
+        **Authors' code.** [ChaudharyShweta/DM-TB-scRNA-seq](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq)
+        has no license file; its scripts were read for methods and not copied.
+
+        **This notebook** is an independent reanalysis, not endorsed by the
+        authors. Subset: two pooled libraries, at most {200 if small_check else DEFAULT_CELL_CAP:,}
+        post-QC cells each (hash-sampled, seed {SEED}); {"a small check run, not the default subset" if small_check else "the default subset"}.
+        Deviations are listed in the table in the immune-state section. Result
+        asset: `{mapped_asset.cid}`.
+
+        **Versions.** {_versions}. Image: `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+        """
+    )
+    return
 
 
 if __name__ == "__main__":
