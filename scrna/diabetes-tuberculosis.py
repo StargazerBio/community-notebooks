@@ -63,19 +63,21 @@ with app.setup:
     # Task environments, one per role. Every pod imports this notebook from the
     # image built from the header above; the SDK's scRNA tasks the analysis
     # calls run on their own `scrna_env`, which `depends_on` deploys with them.
-    # Resources are the measured peaks on the default subset, with headroom.
+    # Memory is each task's measured peak resident set on the default subset
+    # (library 915 MiB, cohort 1,511 MiB) with headroom; CPU counts aren't
+    # measured. The map and run tasks only wait on other pods.
     tb_image = notebook_image(__file__, "stargazer-diabetes-tb")
     tb_library_env = flyte.TaskEnvironment(
         name="diabetes-tb-library",
         image=tb_image,
-        resources=flyte.Resources(cpu=2, memory="6Gi", disk="8Gi"),
+        resources=flyte.Resources(cpu=2, memory="2Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
     tb_cohort_env = flyte.TaskEnvironment(
         name="diabetes-tb-cohort",
         image=tb_image,
-        resources=flyte.Resources(cpu=2, memory="6Gi", disk="8Gi"),
+        resources=flyte.Resources(cpu=2, memory="3Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
@@ -365,8 +367,8 @@ async def prepare_tb_library(accession: str) -> AnnData:
     the four hashtag channels, flagged against the authors' numeric QC limits
     and stored as a new `AnnData` asset. Cache is disabled because the output
     depends on what the store holds, not only on the accession. Runs on
-    `tb_library_env` (2 CPU, 6 GiB): the Matrix Market file is decompressed and
-    parsed in memory.
+    `tb_library_env` (2 CPU, 2 GiB; measured peak 915 MiB): the Matrix Market
+    file is decompressed and parsed in memory.
     """
     if accession not in LIBRARIES:
         raise ValueError(f"Not a selected TB/diabetes-TB library: {accession}")
@@ -418,8 +420,8 @@ async def prepare_tb_cohort(
     cells. QC retention, hashtag audit counts, the input CIDs and the
     deviations ride along in the cohort's `study_manifest_json`; the cohort is
     stored as a `qc_filtered` `AnnData`. Cached: its output is fixed by the
-    asset inputs and `cell_cap`. Runs on `tb_cohort_env` (2 CPU, 6 GiB): both
-    full raw libraries are held in memory at once.
+    asset inputs and `cell_cap`. Runs on `tb_cohort_env` (2 CPU, 3 GiB; measured
+    peak 1,511 MiB): both full raw libraries are held in memory at once.
     """
     if len(raw_assets) != 2 or {a.sample_id for a in raw_assets} != set(LIBRARIES):
         raise ValueError("Both exact TB and diabetes-TB libraries are required")
@@ -537,7 +539,9 @@ async def map_tb_cohort(cohort: AnnData) -> AnnData:
     )
     reduced = await reduce_dimensions(adata=featured, n_pcs=30, n_neighbors=15)
     clustered = await cluster(adata=reduced, resolution=0.75)
-    return await find_markers(adata=clustered)
+    markers = await find_markers(adata=clustered)
+    logger.info(f"map: peak memory {peak_memory_mib()} MiB")
+    return markers
 
 
 @app.function
@@ -559,7 +563,9 @@ async def analyze_tb(cell_cap: int = DEFAULT_CELL_CAP) -> AnnData:
         *(prepare_tb_library(accession=accession) for accession in LIBRARIES)
     )
     cohort = await prepare_tb_cohort(raw_assets=list(raw_assets), cell_cap=cell_cap)
-    return await map_tb_cohort(cohort=cohort)
+    mapped = await map_tb_cohort(cohort=cohort)
+    logger.info(f"run: peak memory {peak_memory_mib()} MiB")
+    return mapped
 
 
 @app.function
