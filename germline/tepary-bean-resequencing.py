@@ -1,6 +1,14 @@
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["flyte", "marimo", "stargazer-bio", "numpy", "scipy", "pandas", "matplotlib"]
+# dependencies = [
+#   "flyte",
+#   "marimo",
+#   "stargazer-bio",
+#   "numpy==2.5.5",
+#   "scipy==1.18.1",
+#   "pandas==3.1.2",
+#   "matplotlib==3.11.2",
+# ]
 #
 # [tool.pixi.workspace]
 # channels = ["conda-forge", "bioconda"]
@@ -10,12 +18,12 @@
 # python = "3.14.*"
 # gatk4 = "==4.2.5.0"
 # bwa = "==0.7.19"
-# samtools = "1.21.*"
-# sambamba = "1.0.*"
-# bcftools = "1.21.*"
+# samtools = "==1.21"
+# sambamba = "==1.0.1"
+# bcftools = "==1.21"
 # fastp = "==0.23.4"
-# plink = "1.90b6.21.*"
-# gemma = "0.98.5.*"
+# plink = "==1.90b6.21"
+# gemma = "==0.98.5"
 #
 # [tool.pixi.pypi-dependencies]
 # stargazer-bio = { path = "/stargazer" }
@@ -23,11 +31,14 @@
 # [tool.stargazer]
 # owners = ["maintainers"]
 # ///
-"""### Tepary bean resequencing: a raw-read callset workflow without truth sets.
+"""### Tepary bean resequencing: raw reads to a hard-filtered SNP callset, then GWAS.
 
-Resequencing, phenotype preparation, structure, GEMMA/EMMAX association and
-structure-adjusted locus analysis for doi:10.64898/2026.11.24.768977.
-Unavailable study data are explicit inputs; no study results are fabricated.
+An independent reanalysis of the public resequencing data behind
+doi:10.64898/2026.11.24.768977. The default run takes one ENA run through
+fastp, BWA-MEM, duplicate removal and GATK HaplotypeCaller on a 1 Mb
+interval, then joint-genotypes and hard-filters it; larger panels are opt-in.
+The GWAS section needs phenotypes the study has not published, so it runs on
+inputs you supply and nothing in it is simulated.
 """
 
 import marimo
@@ -53,7 +64,8 @@ with app.setup:
 
     import flyte
     import marimo as mo
-    from stargazer import R1, R2, Alignment, Reference, Variants
+
+    from stargazer import R1, R2, Alignment, Reference, Variants, assemble
     from stargazer.assets import (
         AlignerIndex,
         AlignmentIndex,
@@ -62,7 +74,7 @@ with app.setup:
         SequenceDict,
         VariantsIndex,
     )
-    from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS
+    from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS, logger
     from stargazer.images import notebook_image
     from stargazer.notebooks import notebook_env
     from stargazer.notebooks.ui import dispatch, run_location
@@ -73,16 +85,32 @@ with app.setup:
     main_env = notebook_env.clone_with(
         name="notebook", resources=flyte.Resources(cpu=2, memory="4Gi")
     )
+    # One image, built from this notebook's header, and one environment per
+    # resource class, so the orchestrating parent stays small while its
+    # children are sized to the work they do.
     tepary_env = flyte.TaskEnvironment(
         name="tepary",
         image=notebook_image(__file__, "stargazer-tepary"),
-        resources=flyte.Resources(cpu=4, memory="24Gi", disk="100Gi"),
+        resources=flyte.Resources(cpu=2, memory="8Gi", disk="30Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
+    )
+    sample_env = tepary_env.clone_with(
+        name="tepary-sample",
+        resources=flyte.Resources(cpu=4, memory="24Gi", disk="100Gi"),
+    )
+    cohort_env = tepary_env.clone_with(
+        name="tepary-cohort",
+        resources=flyte.Resources(cpu=4, memory="24Gi", disk="30Gi"),
     )
     gwas_env = tepary_env.clone_with(
         name="tepary-gwas",
         resources=flyte.Resources(cpu=4, memory="48Gi", disk="500Gi"),
+    )
+    pipeline_env = tepary_env.clone_with(
+        name="tepary-pipeline",
+        resources=flyte.Resources(cpu=1, memory="1Gi", disk="5Gi"),
+        depends_on=[tepary_env, sample_env, cohort_env],
     )
     BUILD = "Frijol_Bayo.gnm1.QH8L"
     REFERENCE_URL = (
@@ -106,7 +134,13 @@ with app.setup:
 
 @app.function
 def fetch_run_metadata() -> list[dict[str, str]]:
-    """Read only ENA metadata; opening the notebook never downloads reads."""
+    """List the study's paired whole-genome runs from ENA's file report.
+
+    This is the notebook's data intake: a metadata query (run, BioSample,
+    FASTQ URLs, MD5s, sizes) for BioProject PRJNA1119990, kept to paired WGS
+    runs of *Phaseolus acutifolius*. It downloads no reads and runs on this
+    machine; reads are fetched only by a submitted run.
+    """
     with urllib.request.urlopen(ENA_URL, timeout=60) as response:
         rows = list(
             csv.DictReader(io.StringIO(response.read().decode()), delimiter="\t")
@@ -130,10 +164,17 @@ def select_runs(
     selected: list[str],
     labels_csv: str,
 ) -> list[dict[str, str]]:
-    """Validate paired ENA files and choose distinct biological accessions.
+    """Choose the runs to process, one per BioSample, and validate their ENA files.
 
-    A curated CSV may map run_accession to wild/cultivated/breeding. Never
-    infer germplasm class from sequencing order or a sample alias.
+    This is where the subset is made. `smoke` takes the first run in sorted
+    accession order (the notebook's default and the one verified here),
+    `manual` takes the runs you pick, and `stratified` takes eight distinct
+    BioSamples from each of the wild, cultivated and breeding classes in a
+    curated `run_accession,germplasm` CSV. Germplasm classes are never
+    inferred from sequencing order or sample aliases, because the study's
+    metadata does not give them. Every chosen run must have exactly two
+    paired FASTQs on ENA with an MD5 and a size; one run per BioSample keeps
+    replicates independent, so multi-run samples need lane merging first.
     """
     labels = {}
     if labels_csv.strip():
@@ -209,7 +250,13 @@ def select_runs(
 
 @app.function
 def snp_filters(preset: str) -> list[tuple[str, str]]:
-    """Failure expressions, with source discrepancies kept visible."""
+    """GATK hard-filter expressions for SNPs, as (filter name, failure expression).
+
+    `source` follows the authors' published code (signed rank-sum cutoffs and
+    SOR > 3). `supplied-summary` follows the study summary supplied with the
+    task, which omits SOR and gives positive rank-sum cutoffs; the two
+    disagree, so both are offered rather than one being silently corrected.
+    """
     if preset == "source":
         return [
             ("lowQD", "QD < 2.0"),
@@ -232,7 +279,11 @@ def snp_filters(preset: str) -> list[tuple[str, str]]:
 
 @app.function
 def download_checked(url: str, destination: Path, md5: str) -> None:
-    """Stream to disk, checking the complete compressed file before use."""
+    """Download `url` to `destination` and check the whole file against its published MD5.
+
+    A mismatch deletes the partial file and raises, so unverified bytes are
+    never stored as an asset.
+    """
     digest = hashlib.md5()
     try:
         with (
@@ -251,7 +302,10 @@ def download_checked(url: str, destination: Path, md5: str) -> None:
 
 @app.function
 async def command_to_file(command: list[str], output: Path) -> None:
-    """Stream large SAM output rather than retaining it in notebook memory."""
+    """Run `command` with its stdout streamed to `output`, so BWA's SAM never sits in memory.
+
+    Raises with the tail of the tool's stderr when it exits non-zero.
+    """
     with (
         output.open("wb") as target,
         output.with_suffix(".stderr").open("wb") as errors,
@@ -268,21 +322,42 @@ async def command_to_file(command: list[str], output: Path) -> None:
 
 @app.function
 async def store_report(path: Path, kind: str, **metadata: str) -> Asset:
-    """Persist a report with graph links without introducing a new SDK type."""
+    """Store a report file as a generic asset whose keyvalues link it into the graph.
+
+    `kind` names the report; a `companion_of` keyvalue attaches it to the
+    asset it describes, so fetching that asset brings the report along.
+    """
     return await Asset.store(path, keyvalues={"asset": kind, **metadata})
 
 
 @app.function
-@tepary_env.task
+@tepary_env.task(cache="disable")
 async def prepare_tepary_reference() -> Reference:
-    """Stage the checked mirror, retaining .fai, dictionary and BWA companions."""
+    """Resolve the Frijol Bayo reference from the asset store, building it only if absent.
+
+    Looks up a Reference of this build whose `source_md5` is the LegumeInfo
+    file's published MD5, and reuses it when its seven companions (the .fai,
+    the GATK dictionary and the five BWA index files) are all stored. Otherwise
+    it downloads the LegumeInfo FASTA, checks the MD5, indexes it with
+    samtools, GATK and BWA, and stores the FASTA and every companion as
+    assets. Its cache is disabled because it resolves by name from the store,
+    which its (empty) inputs don't capture. It runs in `tepary_env`: one CPU
+    class and a small disk, since the reference is about 0.5 GB.
+    """
+    stored = await Reference.find(required=False, build=BUILD, source_md5=REFERENCE_MD5)
+    if stored and len(await assemble(companion_of=stored.cid)) == 7:
+        logger.info(f"Reference {stored.cid} found in the asset store; not downloading")
+        return stored
+    logger.info("Reference not in the asset store; downloading from LegumeInfo")
     output = temp_dir()
     compressed = output / "reference.fa.gz"
     await asyncio.to_thread(download_checked, REFERENCE_URL, compressed, REFERENCE_MD5)
     fasta = output / "Frijol_Bayo.fa"
     with gzip.open(compressed, "rb") as source, fasta.open("wb") as target:
         shutil.copyfileobj(source, target)
-    ref = await Reference.store(fasta, build=BUILD)
+    ref = await Reference.store(
+        fasta, build=BUILD, keyvalues={"source_md5": REFERENCE_MD5}
+    )
     await run(["samtools", "faidx", fasta])
     await run(
         [
@@ -338,32 +413,100 @@ async def store_variants(
 
 
 @app.function
-@tepary_env.task
+def validate_interval(ref_path: Path, interval: str) -> None:
+    """Check a calling interval (blank, `Chr08` or `Chr08:1-1000000`) against the reference.
+
+    The contig names and lengths come from the reference's .fai, which
+    `Reference.fetch()` places beside the FASTA. A blank interval means the
+    whole reference.
+    """
+    if not interval:
+        return
+    contigs = {
+        f[0]: int(f[1])
+        for line in Path(str(ref_path) + ".fai").read_text().splitlines()
+        if (f := line.split("\t"))
+    }
+    match = re.fullmatch(r"([^:]+)(?::([0-9]+)-([0-9]+))?", interval)
+    if not match or match[1] not in contigs:
+        raise ValueError(
+            "Interval must use a contig in this reference, e.g. Chr08:1-1000000."
+        )
+    if match[2] and not 1 <= int(match[2]) <= int(match[3]) <= contigs[match[1]]:
+        raise ValueError("Interval coordinates must lie within the reference contig.")
+
+
+@app.function
+async def resolve_reads(
+    row: dict[str, str], output: Path
+) -> tuple[R1, R2, list[Path], str]:
+    """Return a run's paired FASTQ assets, local paths and where they came from.
+
+    Looks the pair up in the asset store first, matching on the run and on
+    the file's ENA MD5, and fetches them from there when both are present.
+    Only when either is missing does it download both mates from ENA (each
+    checked against its MD5) and store them as R1/R2 assets whose keyvalues
+    record the BioProject, BioSample and MD5, so later runs find them.
+    The source, `asset store` or `ENA download`, is recorded in the sample's QC.
+    """
+    rid = row["run_accession"]
+    md5s = row["fastq_md5"].split(";")
+    found = [
+        await kind.find(required=False, sample_id=rid, ena_md5=md5)
+        for kind, md5 in zip((R1, R2), md5s)
+    ]
+    if all(found):
+        logger.info(f"{rid} reads found in the asset store; not downloading")
+        paths = [await asset.fetch() for asset in found]
+        return found[0], found[1], paths, "asset store"
+    logger.info(f"{rid} reads not in the asset store; downloading from ENA")
+    paths = [output / f"{rid}_{mate}.fastq.gz" for mate in (1, 2)]
+    for url, md5, path in zip(row["fastq_ftp"].split(";"), md5s, paths):
+        await asyncio.to_thread(download_checked, "https://" + url, path, md5)
+    raw1 = await R1.store(
+        paths[0],
+        sample_id=rid,
+        sequencing_platform="ILLUMINA",
+        keyvalues={
+            "bioproject": "PRJNA1119990",
+            "biosample": row["sample_accession"],
+            "ena_md5": md5s[0],
+        },
+    )
+    raw2 = await R2.store(
+        paths[1],
+        sample_id=rid,
+        mate_cid=raw1.cid,
+        sequencing_platform="ILLUMINA",
+        keyvalues={"ena_md5": md5s[1]},
+    )
+    return raw1, raw2, paths, "ENA download"
+
+
+@app.function
+@sample_env.task(cache="auto")
 async def call_tepary_sample(
     ref: Reference, row: dict[str, str], interval: str
 ) -> Variants:
-    """Checked raw reads → fastp → BWA-MEM → sambamba dedup → diploid GVCF.
+    """One accession: reads → fastp → BWA-MEM → duplicate removal → diploid GVCF.
 
-    Entire run downloads and full-reference alignment also happen in smoke
-    mode; only HaplotypeCaller is restricted. No BQSR is performed.
+    Reads come from the asset store when it has them (`resolve_reads`), else
+    from ENA. fastp trims with its defaults; BWA-MEM aligns to the whole
+    reference even when `interval` is set; samtools sorts; sambamba removes
+    duplicates; GATK HaplotypeCaller (ploidy 2, GVCF mode) calls only inside
+    `interval`, or the whole reference when it is blank. There is no BQSR,
+    because no tepary truth set exists. It stores the BAM, GVCF and QC
+    reports (fastp, flagstat, coverage) as linked assets and returns the GVCF.
+    Its output is fixed by its inputs, so Flyte's cache is on: re-running with
+    the same reference, run and interval reuses the result. It runs in
+    `sample_env`: 4 CPUs for the threaded tools, and memory for samtools'
+    sort buffers and a 16 GB GATK heap.
     """
     output = temp_dir()
     rid = row["run_accession"]
     ref_path = await ref.fetch()
-    raw_paths = [output / f"{rid}_{mate}.fastq.gz" for mate in (1, 2)]
-    for url, md5, path in zip(
-        row["fastq_ftp"].split(";"), row["fastq_md5"].split(";"), raw_paths
-    ):
-        await asyncio.to_thread(download_checked, "https://" + url, path, md5)
-    raw1 = await R1.store(
-        raw_paths[0],
-        sample_id=rid,
-        sequencing_platform="ILLUMINA",
-        keyvalues={"bioproject": "PRJNA1119990", "biosample": row["sample_accession"]},
-    )
-    raw2 = await R2.store(
-        raw_paths[1], sample_id=rid, mate_cid=raw1.cid, sequencing_platform="ILLUMINA"
-    )
+    validate_interval(ref_path, interval)
+    raw1, raw2, raw_paths, reads_source = await resolve_reads(row, output)
     clean = [output / f"clean_{mate}.fastq.gz" for mate in (1, 2)]
     await run(
         [
@@ -460,6 +603,7 @@ async def call_tepary_sample(
         "run_accession": rid,
         "biosample": row["sample_accession"],
         "germplasm": row["germplasm"],
+        "reads_source": reads_source,
         "raw_read1_cid": raw1.cid,
         "raw_read2_cid": raw2.cid,
         "alignment_cid": alignment.cid,
@@ -541,7 +685,7 @@ def summarize_snps(path: Path) -> dict:
 
 
 @app.function
-@tepary_env.task
+@cohort_env.task(cache="auto")
 async def finish_tepary_cohort(
     ref: Reference,
     gvcfs: list[Variants],
@@ -551,9 +695,25 @@ async def finish_tepary_cohort(
     preset: str,
     population_filters: bool,
 ) -> Variants:
-    """Joint genotype, retain PASS biallelic SNPs, and persist auditable QC."""
+    """Joint-genotype the GVCFs, hard-filter SNPs, and store the callset with its QC.
+
+    CombineGVCFs then GenotypeGVCFs (the authors' route) make the joint VCF;
+    SelectVariants keeps biallelic SNPs; VariantFiltration tags each failure
+    under the chosen `preset` (`snp_filters`); `bcftools view -f PASS` keeps
+    the passing sites, plus the MAF >= 0.05 and call-rate >= 0.7 population
+    filters when `population_filters` is set. No VQSR is run. It stores the
+    joint, tagged and final VCFs (with tabix indexes), a per-sample QC table
+    and a provenance record (tool versions, filters, input CIDs, notebook
+    hash), and returns the final PASS Variants asset. Its output is fixed by
+    its inputs, so Flyte's cache is on. It runs in `cohort_env`: joint
+    genotyping needs a 16 GB GATK heap but only one pod at a time.
+    """
     output = temp_dir()
     ref_path = await ref.fetch()
+    reference_bases = sum(
+        int(line.split("\t")[1])
+        for line in Path(str(ref_path) + ".fai").read_text().splitlines()
+    )
     paths = [await g.fetch() for g in gvcfs]
     combined, raw = output / "combined.g.vcf.gz", output / "joint.vcf.gz"
     await run(
@@ -700,6 +860,7 @@ async def finish_tepary_cohort(
         "reference_url": REFERENCE_URL,
         "reference_md5": REFERENCE_MD5,
         "reference_cid": ref.cid,
+        "reference_bases": reference_bases,
         "ena_metadata_url": ENA_URL,
         "runs": rows,
         "interval": interval or "whole reference",
@@ -728,7 +889,7 @@ async def finish_tepary_cohort(
 
 
 @app.function
-@tepary_env.task
+@pipeline_env.task(cache="disable")
 async def tepary_resequencing(
     rows: list[dict[str, str]],
     mode: str,
@@ -737,7 +898,19 @@ async def tepary_resequencing(
     preset: str = "source",
     population_filters: bool = False,
 ) -> Variants:
-    """Run at most two samples concurrently, then joint genotype this exact panel."""
+    """The resequencing workflow: reference, per-sample calling, then the cohort callset.
+
+    This is the one task a notebook cell submits; it is a plain async task
+    that awaits the others, so Flyte runs each as its own action. It first
+    validates the request, then resolves the reference
+    (`prepare_tepary_reference`), calls each sample (`call_tepary_sample`, at
+    most two at a time so the actions fit the project's CPU and memory limits),
+    and finishes with `finish_tepary_cohort`. It holds no data itself, so it
+    runs in `pipeline_env` with 1 CPU and 1 GiB, leaving the project's
+    resources to its children. Its cache is disabled: it resolves inputs from
+    the asset store by name, which its own inputs don't capture, while the
+    children it calls are cached on theirs.
+    """
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", cohort_id):
         raise ValueError(
             "Use a cohort ID of 1–64 letters, digits, underscores or hyphens."
@@ -771,22 +944,6 @@ async def tepary_resequencing(
     if mode == "smoke" and (len(rows) != 1 or not interval):
         raise ValueError("Smoke mode needs one run and an explicit reference interval.")
     ref = await prepare_tepary_reference()
-    if interval:
-        ref_path = await ref.fetch()
-        contigs = {
-            f[0]: int(f[1])
-            for line in Path(str(ref_path) + ".fai").read_text().splitlines()
-            if (f := line.split("\t"))
-        }
-        match = re.fullmatch(r"([^:]+)(?::([0-9]+)-([0-9]+))?", interval)
-        if not match or match[1] not in contigs:
-            raise ValueError(
-                "Interval must use a contig in this reference, e.g. Chr08:1-1000000."
-            )
-        if match[2] and not 1 <= int(match[2]) <= int(match[3]) <= contigs[match[1]]:
-            raise ValueError(
-                "Interval coordinates must lie within the reference contig."
-            )
     gvcfs = []
     for start in range(0, len(rows), 2):
         gvcfs.extend(
@@ -2026,46 +2183,61 @@ async def tepary_gwas(
 
 @app.cell
 def _():
-    mo.md("""
-    # Tepary bean resequencing without a truth set
-
-    Rerunnable resequencing and GWAS workflow for *Whole-genome resequencing and indoor
-    phenotyping resolve the genetic architecture of drought stress response in
-    tepary bean* ([preprint, CC-BY 4.0](https://doi.org/10.64898/2026.11.24.768977)).
-    The supplied study summary reports 363 accessions and 6,912,813 biallelic SNPs.
-    A subset or regional run cannot reproduce that count or the drought GWAS.
-
-    **Methods correction:** the [authors' code](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/blob/10d04d88f0ef5249d7d356127ba2dca558defcce/README.md)
-    explicitly uses GVCFs → CombineGVCFs → GenotypeGVCFs. Its SNP filters include
-    **SOR > 3, MQRankSum < −12.5, ReadPosRankSum < −8**. The supplied summary
-    omits SOR and gives positive rank-sum thresholds; both configurations are
-    available below. The preprint full text could not be fetched during implementation.
-
-    fastp → BWA-MEM 0.7.19 → coordinate sort → sambamba duplicate removal →
-    GATK 4.2.5.0 diploid HaplotypeCaller → joint genotyping → hard-filtered SNPs.
-    **BQSR and VQSR are absent:** no species truth resources are assumed.
-    BWA 0.7.19 replaces paper version 0.7.17 because the latter’s Bioconda
-    zlib pin conflicts with Python 3.14. This is an upstream reproduction with
-    documented adaptations: fastp defaults,
-    sambamba duplicate removal, and separate filter tags rather than a compound
-    expression. The GWAS section below continues from an existing callset and
-    supplied phenotypes through association, replication and locus analysis.
-    Raw-image segmentation and VEP consequence prediction remain separate inputs/tools.
-
-    [ENA panel](https://www.ebi.ac.uk/ena/browser/view/PRJNA1119990) reads are
-    checked against ENA MD5s. The [LegumeInfo reference](https://data.legumeinfo.org/Phaseolus/acutifolius/genomes/Frijol_Bayo.gnm1.QH8L/)
-    is checked against its published MD5. No GFF is needed for calling; annotation
-    uses the optional matching GFF for gene intersections below; VEP consequence
-    prediction requires a separate VEP setup. The promised
-    [Dryad deposit](https://doi.org/10.5061/dryad.9w0vt4bwb) is not required.
-    """)
-
-
-@app.cell
-def _():
     metadata_button = mo.ui.run_button(label="Load ENA run metadata")
     mo.vstack(
         [
+            mo.md("""
+    # Tepary bean resequencing without a truth set
+
+    An independent reanalysis of the public resequencing data in *Whole-genome
+    resequencing and indoor phenotyping resolve the genetic architecture of
+    drought stress response in tepary bean*
+    ([preprint, CC-BY 4.0](https://doi.org/10.64898/2026.11.24.768977)). The
+    study sequenced 363 accessions and reports 6.9 million SNPs; this notebook
+    reruns the calling pipeline on a subset, so it cannot reproduce that count
+    or the drought GWAS. The last cell compares what it measures with the
+    paper's reported values.
+
+    **How the notebook is organized**
+
+    1. *Setup* (top of the file, run on this machine and in task pods): imports,
+       the pinned tool versions in the script header (the same header builds the
+       task image), and the task environments, one per resource class.
+    2. *Inputs*: metadata from [ENA](https://www.ebi.ac.uk/ena/browser/view/PRJNA1119990)
+       is the only thing fetched when you press the button below. Reads and the
+       [LegumeInfo reference](https://data.legumeinfo.org/Phaseolus/acutifolius/genomes/Frijol_Bayo.gnm1.QH8L/)
+       are downloaded by the run, each checked against its published MD5, and
+       only when the asset store does not already hold them.
+    3. *Subset*: `select_runs` picks the runs (default: the first accession in
+       sorted order) and `Chr08:1-1000000` limits calling.
+    4. *Workflow*: `tepary_resequencing` is the task the run button submits
+       through `dispatch()`. It resolves the reference, calls each sample in a
+       task of its own (two at a time), then joint-genotypes and filters.
+    5. *Results*: the callset, per-sample QC, provenance, and a comparison with
+       the paper. Re-running the run cell attaches to the run already started
+       for the same inputs instead of starting another.
+
+    **Methods correction.** The [authors' code](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/blob/10d04d88f0ef5249d7d356127ba2dca558defcce/README.md)
+    uses GVCFs, CombineGVCFs and GenotypeGVCFs, with SNP filters including
+    **SOR > 3, MQRankSum < -12.5, ReadPosRankSum < -8**. The study summary
+    supplied for this task omits SOR and gives positive rank-sum thresholds;
+    both are offered below. The preprint's full text could not be fetched, so
+    its methods are read from the authors' code and the summary.
+
+    **Pipeline:** fastp, BWA-MEM 0.7.19, coordinate sort, sambamba duplicate
+    removal, GATK 4.2.5.0 diploid HaplotypeCaller, joint genotyping,
+    hard-filtered SNPs. **BQSR and VQSR are absent** because no tepary truth
+    resources exist.
+
+    **Deviations from the paper:** BWA 0.7.19 replaces 0.7.17 (its Bioconda
+    build conflicts with Python 3.14); fastp runs at its defaults, not the
+    batch-specific trimming the authors used; sambamba removes duplicates where
+    the authors document Picard marking; filters are separate tags, not one
+    compound expression. The GWAS section (below) continues from a callset and
+    phenotypes you supply; raw-image segmentation and VEP consequence
+    prediction are outside this notebook. The study's Dryad deposit is not
+    required for the resequencing half.
+    """),
             mo.md(
                 "## Choose the panel\nLoad metadata first; reference and FASTQ downloads start only when you run."
             ),
@@ -2079,7 +2251,17 @@ def _():
 async def _(metadata_button):
     mo.stop(not metadata_button.value, mo.md("Load ENA metadata to configure a run."))
     ena_rows = await asyncio.to_thread(fetch_run_metadata)
-    mo.ui.table(ena_rows, selection=None, page_size=10)
+    mo.vstack(
+        [
+            mo.md(
+                f"**{len(ena_rows)} paired whole-genome runs** of *P. acutifolius* "
+                "in PRJNA1119990 (`fetch_run_metadata`: metadata only, nothing "
+                "downloaded). Each row carries the FASTQ URLs, MD5s and sizes that "
+                "the run later checks its downloads against."
+            ),
+            mo.ui.table(ena_rows, selection=None, page_size=10),
+        ]
+    )
     return (ena_rows,)
 
 
@@ -2131,9 +2313,17 @@ def _(ena_rows):
             population,
             where,
             mo.md(
-                "Use a Linux x86-64 environment from this notebook's header, or choose the cluster. "
-                "The 24-accession selection uses sorted run IDs within curated groups, one run per BioSample. "
-                "Weedy accessions are available in manual mode. Multi-run samples need merging before use."
+                "**Mode** sets the subset: the default smoke test is one run called on one "
+                "interval; *Manual* takes the runs you pick; *24 accessions* takes eight "
+                "wild, eight cultivated and eight breeding runs from your curated CSV, "
+                "in sorted order within each class, one run per BioSample (weedy accessions "
+                "are manual-only; multi-run samples need lane merging first). "
+                "**Hard filters** choose between the authors' code and the supplied summary "
+                "(see the correction above). **Population filters** add the upstream "
+                "MAF and call-rate cut. **Run** is where tasks execute: *On the cluster* "
+                "submits a Flyte run; *On this machine* runs every task in this "
+                "notebook's own process, which needs the header's tools installed and "
+                "an x86-64 Linux environment."
             ),
         ]
     )
@@ -2164,8 +2354,9 @@ def _(ena_rows, labels, mode, runs):
                 plan_error
                 if plan_error
                 else f"**{len(plan)} accessions**, **{_bytes / 1e9:.2f} GB compressed FASTQs**. "
-                "Smoke mode still downloads complete paired runs and aligns to the full reference; "
-                "the interval reduces calling work only. No runtime estimate is asserted. "
+                "This is the subset `select_runs` chose. Smoke mode still downloads complete "
+                "paired runs and aligns to the full reference; the interval reduces calling "
+                "work only. Reads already in the asset store are not downloaded again. "
                 "Use a new cohort ID for a different panel or configuration."
             ),
             mo.ui.table(plan, selection=None),
@@ -2189,6 +2380,12 @@ async def _(
 ):
     mo.stop(bool(plan_error) or not plan, mo.md(plan_error or "Choose runs."))
     mo.stop(not launch.value, mo.md("Review the panel and press **Run resequencing**."))
+    # `dispatch` is the call that submits the run (or, on this machine, runs it).
+    # It keys the run on the task, this file's code and these inputs, so
+    # re-running this cell after a dropped connection, a reopened notebook or
+    # a failure attaches to that run, or recovers it reusing the actions that
+    # succeeded, instead of submitting another. A changed control or an edit
+    # to this file is a new run.
     with mo.status.spinner(title="Resequencing the selected tepary panel..."):
         result = await dispatch(
             where,
@@ -2200,6 +2397,10 @@ async def _(
             preset=filter_picker.value,
             population_filters=population.value,
         )
+    mo.md(
+        f"Run finished: final PASS-SNP VCF `{result.cid}`. The next cell reads "
+        "its QC and provenance from the asset store."
+    )
     return (result,)
 
 
@@ -2217,8 +2418,13 @@ async def _(result):
                 f"## Callset and QC\n**{_summary['sites']:,} PASS biallelic SNPs**, "
                 f"Ts/Tv **{_summary['ts_tv']}** across **{len(result.source_samples)}** samples. "
                 f"Interval: `{_provenance['interval']}`. Final VCF CID: `{result.cid}`. "
-                "Ts/Tv and depth are diagnostics, not a calibrated accuracy estimate. "
-                "Mean DP at called SNPs is distinct from full-reference alignment depth."
+                "The table is one row per sample: read counts before and after fastp, "
+                "post-duplicate-removal mapped reads, sites called and non-reference, the "
+                "missing fraction and mean depth at called SNPs, the CIDs of each stored "
+                "intermediate, and `reads_source` (whether the reads came from the asset "
+                "store or were downloaded from ENA). Ts/Tv and depth are diagnostics, not a "
+                "calibrated accuracy estimate; mean DP at called SNPs is distinct from "
+                "full-reference alignment depth."
             ),
             mo.ui.table(_qc, selection=None),
             mo.download(
@@ -2232,14 +2438,78 @@ async def _(result):
                 label="Download provenance",
             ),
             mo.md(
-                "The graph retains raw reads, deduplicated BAMs, GVCFs, unfiltered joint VCF, tagged SNPs, "
-                "PASS SNPs, and companion indices/reports. Fetch the final Variants asset by CID for the full VCF. "
-                "The provenance links exact inputs, versions and the notebook hash.\n\n"
-                "To compare with an eventual author callset, use the same reference, sample set, intervals and filters; "
-                "normalize both VCFs before genotype concordance. Chr8:1–1,000,000 is a smoke interval, "
-                "not a claimed domestication locus. Exact lead coordinates and a public comparison VCF are required "
-                "before locus validation. Structure-adjusted LD, rank-normalized phenotypes and trait-specific "
-                "sample counts are handled in the GWAS section below."
+                "The asset store keeps the raw reads, deduplicated BAMs, GVCFs, unfiltered "
+                "joint VCF, tagged SNPs, PASS SNPs and their indexes and reports; fetch the "
+                "final Variants asset by CID for the full VCF. The provenance links exact "
+                "inputs, tool versions and the notebook's hash. Chr08:1-1,000,000 is a smoke "
+                "interval, not a claimed domestication locus; locus validation needs the "
+                "authors' lead coordinates and a public comparison VCF."
+            ),
+        ]
+    )
+
+
+@app.cell
+async def _(ena_rows, result):
+    _vcf_path = Path(await result.fetch())
+    _provenance = json.loads((_vcf_path.parent / "provenance.json").read_text())
+    _summary = _provenance["summary"]
+    _genome_mb = _provenance["reference_bases"] / 1e6
+    _region = re.fullmatch(r"[^:]+:([0-9]+)-([0-9]+)", _provenance["interval"])
+    _region_mb = (
+        (int(_region[2]) - int(_region[1]) + 1) / 1e6
+        if _region
+        else _genome_mb
+        if _provenance["interval"] == "whole reference"
+        else None
+    )
+    _density = _summary["sites"] / _region_mb if _region_mb else None
+    mo.vstack(
+        [
+            mo.md(
+                "## Comparison with the paper\n"
+                "The paper's values are from its abstract (bioRxiv v1, 2026-11-26; the "
+                "full text could not be retrieved, so no figure or table is cited). "
+                "Each row says whether this run can be set beside it."
+            ),
+            mo.ui.table(
+                [
+                    {
+                        "quantity": "Accessions sequenced",
+                        "paper": "363 (abstract)",
+                        "this notebook": f"ENA lists {len(ena_rows)} paired WGS runs; "
+                        f"this run used {len(_provenance['runs'])}",
+                        "reading": "The ENA panel is smaller than the paper's 363 accessions; "
+                        "nothing in the metadata explains the gap. The run uses a subset by design.",
+                    },
+                    {
+                        "quantity": "Biallelic SNPs",
+                        "paper": "6.9 million across 363 accessions (abstract), "
+                        f"about {6.9e6 / _genome_mb:,.0f} per Mb of this assembly",
+                        "this notebook": f"{_summary['sites']:,} PASS SNPs in "
+                        f"{_provenance['interval']} from {len(_provenance['runs'])} "
+                        "accession(s)"
+                        + (f", {_density:,.0f} per Mb" if _density else ""),
+                        "reading": "Not comparable. One accession called against one reference "
+                        "carries only its own differences from it, while the paper's count is "
+                        "the union over 363 accessions; a 1 Mb interval is also not a genome-wide mean.",
+                    },
+                    {
+                        "quantity": "Ts/Tv of the callset",
+                        "paper": "not stated in the abstract",
+                        "this notebook": f"{_summary['ts_tv']}",
+                        "reading": "No paper value to compare; reported as a diagnostic.",
+                    },
+                    {
+                        "quantity": "GWAS: 104 measurements, 113 significant SNPs at 46 positions, "
+                        "three drought and six control loci, chromosome 8 locus",
+                        "paper": "reported (abstract)",
+                        "this notebook": "not run",
+                        "reading": "Needs the study's phenotype tables, which are unpublished; "
+                        "the GWAS section below runs only on files you supply.",
+                    },
+                ],
+                selection=None,
             ),
         ]
     )
@@ -2247,14 +2517,22 @@ async def _(result):
 
 @app.cell
 def _():
-    mo.md("""
+    refresh_gwas_inputs = mo.ui.run_button(label="Refresh stored callsets")
+    mo.vstack(
+        [
+            mo.md("""
     # Phenotypes → drought GWAS → candidate loci
 
-    This section runs independently of the resequencing controls. Supply an
-    existing Frijol Bayo VCF (the authors' processed VCF or this notebook's
-    genome-wide callset), phenotype CSV/TSV, accession mapping and trait manifest.
-    Files are uploaded as graph assets before cluster dispatch. The unpublished
-    Dryad data are inputs, never silently replaced with simulated observations.
+    This section runs independently of the resequencing controls and needs
+    files the study has not published: the phenotype tables are promised in its
+    [Dryad deposit](https://doi.org/10.5061/dryad.9w0vt4bwb), which is not
+    available, so nothing here ran on study data and none of its resource sizes
+    are measured. Supply an existing Frijol Bayo VCF (the authors' processed VCF
+    or this notebook's genome-wide callset), phenotype CSV/TSV, accession mapping
+    and trait manifest. Files are stored as assets before the run is submitted,
+    and are never replaced with simulated observations. The run is the
+    `tepary_gwas` task, submitted by `dispatch()` as above; it works on whole
+    panels, so traits are tested one after another inside it.
 
     **Wide phenotype file:** `Accession` plus the exact columns in the manifest
     (e.g. the authors' `TeparyBean.GWASready.csv`). One accession per row.
@@ -2288,13 +2566,10 @@ def _():
     [EMMAX guide](https://genome.sph.umich.edu/wiki/EMMAX) and
     [PLINK documentation](https://www.cog-genomics.org/plink/1.9/).
     Phenotype inputs follow the authors’ [processing script](https://github.com/aparnahorti/BTI_Tepary_Bean_Phenotyping_Pipeline/blob/main/Statistical_analysis_of_processed_images.rmd).
-    """)
-
-
-@app.cell
-def _():
-    refresh_gwas_inputs = mo.ui.run_button(label="Refresh graph callsets")
-    mo.vstack([refresh_gwas_inputs])
+    """),
+            refresh_gwas_inputs,
+        ]
+    )
     return (refresh_gwas_inputs,)
 
 
@@ -2372,8 +2647,8 @@ async def _(refresh_gwas_inputs):
                 "## GWAS inputs and settings\nA one-sample resequencing smoke test cannot support this stage. "
                 "Whole-panel runs test every manifest trait with sufficient data and every marker surviving filtering. "
                 "No cap is imposed on traits, tested markers or significant loci. "
-                "Traits run sequentially. The cluster task reserves 4 CPUs, 48 GiB memory and 500 GiB temporary disk; "
-                "local execution needs equivalent available resources for a full study."
+                "Traits run sequentially. The cluster task reserves 4 CPUs, 48 GiB memory and 500 GiB temporary disk, "
+                "an estimate for a full study that has not been measured; local execution needs equivalent resources."
             ),
             gwas_picker,
             gwas_vcf_path,
@@ -2587,6 +2862,55 @@ async def _(gwas_result):
             ),
         ]
     )
+
+
+@app.cell
+def _():
+    import importlib.metadata as _md
+    import os as _os
+
+    _header = Path(__file__).read_text()
+    _tools = re.search(r"\[tool\.pixi\.dependencies\]\n((?:# .*\n)+)", _header)
+    _pins = "\n".join(line[2:] for line in _tools[1].splitlines())
+    mo.md(f"""
+    ## Attribution and scope
+
+    **Paper reanalysed.** Srinivasan, A.; Yu, L.; Nichols, R.; Miller, E.; Voss, A.;
+    Nelson, A. D. L.; Pauli, D.; Porch, T.; Julkowska, M. M. *Whole-genome
+    resequencing and indoor phenotyping resolve the genetic architecture of drought
+    stress response in tepary bean.* bioRxiv (version 1, posted 2026-11-26).
+    [doi:10.64898/2026.11.24.768977](https://doi.org/10.64898/2026.11.24.768977),
+    licensed CC-BY 4.0.
+
+    **Data.** Reads: ENA/NCBI SRA BioProject
+    [PRJNA1119990](https://www.ebi.ac.uk/ena/browser/view/PRJNA1119990), public
+    INSDC data. Reference: *P. acutifolius* Frijol Bayo `{BUILD}` from
+    [LegumeInfo](https://data.legumeinfo.org/Phaseolus/acutifolius/genomes/Frijol_Bayo.gnm1.QH8L/)
+    (a public, open-licence copy of the JGI Phytozome assembly; cite Moghaddam et al.
+    2021, *Nat. Commun.* [10.1038/s41467-021-22858-x](https://doi.org/10.1038/s41467-021-22858-x)).
+    Authors' code used as the methods source:
+    [Tepary-Genomic-Studies](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/tree/{SOURCE_COMMIT})
+    at commit `{SOURCE_COMMIT[:7]}`, and the
+    [phenotyping pipeline](https://github.com/aparnahorti/BTI_Tepary_Bean_Phenotyping_Pipeline)
+    for the phenotype inputs. The study's phenotype tables are not public, so
+    the GWAS section has not been run on study data.
+
+    **This is an independent reanalysis, not endorsed by the authors.** It runs
+    the calling pipeline on a subset (by default one ENA run on `Chr08:1-1000000`),
+    without BQSR or VQSR, with the deviations listed at the top (BWA 0.7.19,
+    fastp defaults, sambamba duplicate removal, separate filter tags). Its
+    numbers are not the paper's; see the comparison above.
+
+    **Versions this notebook runs with.** Stargazer SDK
+    `{_md.version("stargazer-bio")}`, notebook image
+    `{_os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`. The tools in
+    its task image are pinned in the script header, and each run's `provenance.json`
+    records the versions the tools reported:
+
+    ```
+    {_pins}
+    ```
+    """)
 
 
 if __name__ == "__main__":
