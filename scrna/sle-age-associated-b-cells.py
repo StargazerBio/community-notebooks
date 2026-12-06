@@ -1,8 +1,9 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "anndata", "flyte", "harmonypy", "igraph", "marimo", "matplotlib",
-#   "numpy", "pandas", "scanpy", "scikit-image", "scipy", "stargazer-bio",
+#   "anndata==0.13.4", "flyte", "harmonypy==2.1.0", "igraph==1.0.0", "marimo",
+#   "matplotlib==3.11.2", "numpy==2.5.5", "pandas==3.1.1", "scanpy==1.13.0",
+#   "scikit-image==0.26.0", "scipy==1.18.1", "stargazer-bio",
 # ]
 #
 # [tool.pixi.dependencies]
@@ -22,10 +23,14 @@ __generated_with = "0.25.1"
 app = marimo.App(width="medium")
 
 with app.setup:
+    # Imports and config. Everything here also loads in each cluster pod, which
+    # imports this module to find the tasks it runs.
+    import asyncio
     import gzip
     import hashlib
     import importlib.metadata
     import json
+    import resource
     import shutil
     import tarfile
     import urllib.request
@@ -59,13 +64,33 @@ with app.setup:
         "Six human donors: B-cell map, ABC candidates and CD68/NKG7/AREG evidence."
     )
 
+    # Every notebook-defined task runs on this notebook's image (its header,
+    # then the SDK). Resources are per environment, so each resource class is
+    # a clone: the orchestrators wait on children and stay small; the work
+    # tasks are sized from peaks measured on the default subset (their
+    # `[resources]` log line). The SDK tasks they call run on `scrna_env`.
     abc_env = flyte.TaskEnvironment(
         name="sle-abc",
         image=notebook_image(__file__, "stargazer-sle-abc"),
-        resources=flyte.Resources(cpu=2, memory="8Gi", disk="10Gi"),
+        resources=flyte.Resources(cpu=1, memory="1Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
-        depends_on=[scrna_env],
+    )
+    fetch_env = abc_env.clone_with(
+        name="sle-abc-fetch", resources=flyte.Resources(cpu=1, memory="4Gi")
+    )
+    cohort_env = abc_env.clone_with(
+        name="sle-abc-cohort", resources=flyte.Resources(cpu=2, memory="8Gi")
+    )
+    embed_env = abc_env.clone_with(
+        name="sle-abc-embed", resources=flyte.Resources(cpu=2, memory="8Gi")
+    )
+    select_env = abc_env.clone_with(
+        name="sle-abc-select", resources=flyte.Resources(cpu=1, memory="4Gi")
+    )
+    flow_env = abc_env.clone_with(
+        name="sle-abc-flow",
+        depends_on=[fetch_env, cohort_env, embed_env, select_env, scrna_env],
     )
 
     SAMPLES = {
@@ -122,6 +147,18 @@ with app.setup:
         "myeloid": ["LYZ", "S100A8", "FCN1"],
     }
     SUBTYPE_GENES = ["CD68", "NKG7", "AREG"]
+    TOOL_VERSIONS = (
+        "stargazer-bio",
+        "scanpy",
+        "harmonypy",
+        "anndata",
+        "numpy",
+        "pandas",
+        "scipy",
+        "igraph",
+        "marimo",
+        "flyte",
+    )
     DEVIATIONS = [
         {
             "step": "Scope",
@@ -283,53 +320,89 @@ def capped_indices(names, cap: int, seed: int):
 
 
 @app.function
-@abc_env.task(cache="disable")
-async def prepare_bcell_inputs() -> list[AnnData]:
-    """Download the six public libraries, with no full FASTQ or reference download."""
-    assets = []
-    for accession, meta in SAMPLES.items():
-        directory = temp_dir()
-        base = f"https://ftp.ncbi.nlm.nih.gov/geo/samples/{accession[:-3]}nnn/{accession}/suppl/"
-        if meta["series"] == "GSE163121":
-            name = f"{accession}_filtered_gene_bc_matrices-{meta['donor']}.tar.gz"
-            source_files = [fetch_input(base + name, directory / name)]
-            unpack_10x(directory / name, directory)
-        else:
-            source_files = []
-            for name in ("genes.tsv.gz", "barcodes.tsv.gz", "matrix.mtx.gz"):
-                source_files.append(
-                    fetch_input(base + accession + "_" + name, directory / name)
-                )
-        counts = read_counts(directory, accession)
-        if not counts.var_names.str.startswith("MT-").any():
-            raise ValueError(
-                f"No human MT- symbols in {accession}; check feature annotation"
-            )
-        counts.obs["paper_numeric_qc_pass"] = paper_qc_mask(counts)
-        counts.uns["input_provenance_json"] = json.dumps(
-            {"accession": accession, **meta, "files": source_files}
-        )
-        path = directory / f"{accession}.h5ad"
-        counts.write_h5ad(path)
-        assets.append(
-            await AnnData.store(
-                path,
-                sample_id=accession,
-                organism="human",
-                stage="raw",
-                n_obs=counts.n_obs,
-                n_vars=counts.n_vars,
-            )
-        )
-    return assets
+def log_peak(task: str) -> None:
+    """Log the process's peak memory, the figure the task's `resources=` are sized from."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    print(f"[resources] {task} peak_rss_mib={peak:.0f}")
 
 
 @app.function
-@abc_env.task(cache="disable")
+@fetch_env.task(cache="disable")
+async def resolve_library(accession: str) -> AnnData:
+    """Return one donor's raw 10x counts as a `raw` AnnData asset, fetching only if absent.
+
+    Input resolution. The asset store is searched first by the accession this
+    notebook stamps on what it fetches (`source_accession`); a hit is returned
+    untouched and nothing is downloaded. Otherwise the library's processed
+    10x matrix is downloaded from its public GEO sample page (about 15-25 MB;
+    no FASTQs, no reference), read with duplicate gene symbols summed, tagged
+    with the paper's numeric QC pass flag and its provenance (URLs, sha256,
+    bytes), and stored as a new asset. Cache is disabled because the result
+    depends on what the store holds, not on `accession` alone. Memory scales
+    with the matrix and its sparse transpose, hence `fetch_env`.
+    """
+    existing = await AnnData.find(
+        required=False, source_accession=accession, stage="raw"
+    )
+    if existing is not None:
+        print(f"[lookup] {accession} already in the store ({existing.cid}); no fetch")
+        log_peak("resolve_library")
+        return existing
+    print(f"[lookup] {accession} not in the store; fetching from GEO")
+    meta = SAMPLES[accession]
+    directory = temp_dir()
+    base = f"https://ftp.ncbi.nlm.nih.gov/geo/samples/{accession[:-3]}nnn/{accession}/suppl/"
+    if meta["series"] == "GSE163121":
+        name = f"{accession}_filtered_gene_bc_matrices-{meta['donor']}.tar.gz"
+        source_files = [fetch_input(base + name, directory / name)]
+        unpack_10x(directory / name, directory)
+    else:
+        source_files = []
+        for name in ("genes.tsv.gz", "barcodes.tsv.gz", "matrix.mtx.gz"):
+            source_files.append(
+                fetch_input(base + accession + "_" + name, directory / name)
+            )
+    counts = read_counts(directory, accession)
+    if not counts.var_names.str.startswith("MT-").any():
+        raise ValueError(
+            f"No human MT- symbols in {accession}; check feature annotation"
+        )
+    counts.obs["paper_numeric_qc_pass"] = paper_qc_mask(counts)
+    counts.uns["input_provenance_json"] = json.dumps(
+        {"accession": accession, **meta, "files": source_files}
+    )
+    path = directory / f"{accession}.h5ad"
+    counts.write_h5ad(path)
+    asset = await AnnData.store(
+        path,
+        sample_id=accession,
+        organism="human",
+        stage="raw",
+        n_obs=counts.n_obs,
+        n_vars=counts.n_vars,
+        keyvalues={"source_accession": accession, "source": "NCBI GEO supplementary"},
+    )
+    log_peak("resolve_library")
+    return asset
+
+
+@app.function
+@cohort_env.task(cache="auto")
 async def assemble_bcell_cohort(
     raw_assets: list[AnnData], cell_cap: int = DEFAULT_CELL_CAP
 ) -> AnnData:
-    """QC per donor, retain a deterministic subset, then align gene symbols."""
+    """Apply the paper's per-donor QC, cap each donor reproducibly, and merge the six.
+
+    Inputs are the six raw library assets and `cell_cap`, so the output is
+    fixed by them and the task is cached. Per donor: the SDK `qc_filter`
+    (min_genes=200, min_cells=3, max_pct_mt=12), then the paper's strict
+    numeric bounds stored at fetch time; the survivors are cut to `cell_cap`
+    cells by a seeded hash of the barcode, independent of row order. Merging
+    is an outer join on gene symbols with zero fill (GRCh38 and GRCh37 symbol
+    sets differ). Output is a `qc_filtered` AnnData whose `uns` carries the
+    per-donor audit table, input provenance and parameters. Memory: all six
+    capped donors are held at once, hence `cohort_env`.
+    """
     donors, audit, provenance = [], [], []
     for raw in raw_assets:
         filtered = await qc_filter(
@@ -365,7 +438,7 @@ async def assemble_bcell_cohort(
     )
     path = temp_dir() / "sle-bcells-cohort.h5ad"
     merged.write_h5ad(path)
-    return await AnnData.store(
+    asset = await AnnData.store(
         path,
         sample_id="sle-abc-human-cohort",
         organism="human",
@@ -373,12 +446,23 @@ async def assemble_bcell_cohort(
         n_obs=merged.n_obs,
         n_vars=merged.n_vars,
     )
+    log_peak("assemble_bcell_cohort")
+    return asset
 
 
 @app.function
-@abc_env.task(cache="disable")
+@embed_env.task(cache="auto")
 async def embed_bcells(featured: AnnData) -> AnnData:
-    """Correct PCA by donor with Harmony; keep uncorrected expression for markers."""
+    """Embed cells: PCA, Harmony correction by donor, neighbours and UMAP.
+
+    Input is a `select_features` asset (log-normalized, batch-aware HVGs
+    marked); output is a `reduced` AnnData with `X_pca`, `X_pca_harmony`,
+    the neighbour graph and `X_umap`, all seeded. Harmony replaces the
+    paper's Seurat integration (see Deviations); only the embedding is
+    corrected, expression stays uncorrected so marker tests read real
+    values. Up to 45 PCs. PCA and UMAP on the full cohort dominate memory,
+    hence `embed_env`.
+    """
     counts = sc.read_h5ad(await featured.fetch())
     n_pcs = min(45, counts.n_obs - 1, int(counts.var["highly_variable"].sum()) - 1)
     if n_pcs < 2:
@@ -409,7 +493,7 @@ async def embed_bcells(featured: AnnData) -> AnnData:
     )
     path = temp_dir() / "sle-bcells-embedded.h5ad"
     counts.write_h5ad(path)
-    return await AnnData.store(
+    asset = await AnnData.store(
         path,
         sample_id=featured.sample_id,
         organism="human",
@@ -418,12 +502,23 @@ async def embed_bcells(featured: AnnData) -> AnnData:
         n_obs=counts.n_obs,
         n_vars=counts.n_vars,
     )
+    log_peak("embed_bcells")
+    return asset
 
 
 @app.function
-@abc_env.task(cache="disable")
+@flow_env.task(cache="auto")
 async def map_bcells(cohort: AnnData, resolution: float = 1.2) -> AnnData:
-    """Shared first/second-pass normalization, HVG, Harmony, Leiden and markers."""
+    """The shared mapping chain used for both passes, as one workflow.
+
+    `normalize` -> `select_features` (4,000 HVGs, per-donor batch key) ->
+    `embed_bcells` -> `cluster` (Leiden at `resolution`) -> `find_markers`.
+    Input is a `qc_filtered` AnnData of raw counts; output has Leiden labels
+    and ranked markers. Pass 1 runs it on the whole cohort at resolution 1.2
+    (the paper's global value); pass 2 on the ABC candidates at 0.5. It only
+    orchestrates, so it stays small; the SDK tasks run on `scrna_env`.
+    Cached: its output is fixed by its inputs.
+    """
     normalized = await normalize(adata=cohort)
     featured = await select_features(
         adata=normalized, n_top_genes=4000, batch_key="donor"
@@ -498,14 +593,21 @@ def abc_count_subset(source, cluster_ids: list[str]):
 
 
 @app.function
-@abc_env.task(cache="disable")
+@select_env.task(cache="auto")
 async def select_abc_cells(mapped: AnnData, cluster_ids: list[str]) -> AnnData:
-    """Reset to raw retained UMIs before the second pass; preserve donor/global labels."""
+    """Cut the chosen global clusters out as a fresh count matrix for pass 2.
+
+    Inputs are the pass-1 asset and the researcher's chosen cluster labels.
+    The output is a `qc_filtered` AnnData of the selected cells' original
+    counts (not the pass-1 normalized values), with donor, condition and
+    their `global_leiden` label kept, so the second pass finds its own
+    variable genes and embedding. Raises if fewer than 50 cells are selected.
+    """
     source = sc.read_h5ad(await mapped.fetch())
     subset = abc_count_subset(source, cluster_ids)
     path = temp_dir() / "sle-abc-candidates.h5ad"
     subset.write_h5ad(path)
-    return await AnnData.store(
+    asset = await AnnData.store(
         path,
         sample_id="sle-abc-candidates",
         organism="human",
@@ -514,6 +616,44 @@ async def select_abc_cells(mapped: AnnData, cluster_ids: list[str]) -> AnnData:
         n_obs=subset.n_obs,
         n_vars=subset.n_vars,
     )
+    log_peak("select_abc_cells")
+    return asset
+
+
+@app.function
+@flow_env.task(cache="disable")
+async def map_cohort(cell_cap: int = DEFAULT_CELL_CAP) -> AnnData:
+    """Pass 1 workflow: acquire the six libraries, QC and cap them, map the B cells.
+
+    Order: `resolve_library` for each accession (at most three at once, so the
+    parallel pods fit a project's CPU and memory quota) -> `assemble_bcell_cohort`
+    -> `map_bcells` at resolution 1.2. Returns the global map. The parent
+    resolves its inputs from the store by name, so its cache is disabled; the
+    children it calls are cached on their own inputs, so an edit reuses every
+    step it didn't change.
+    """
+    gate = asyncio.Semaphore(3)
+
+    async def _resolve(accession: str) -> AnnData:
+        async with gate:
+            return await resolve_library(accession=accession)
+
+    libraries = await asyncio.gather(*(_resolve(a) for a in SAMPLES))
+    cohort = await assemble_bcell_cohort(raw_assets=list(libraries), cell_cap=cell_cap)
+    return await map_bcells(cohort=cohort, resolution=1.2)
+
+
+@app.function
+@flow_env.task(cache="auto")
+async def recluster_abc(mapped: AnnData, cluster_ids: list[str]) -> AnnData:
+    """Pass 2 workflow: recluster the researcher's chosen ABC candidate clusters.
+
+    `select_abc_cells` then `map_bcells` at resolution 0.5 (the paper gives no
+    reproducible value for its ABC subclustering). Its inputs are the pass-1
+    asset and literal labels, so it is cached.
+    """
+    candidates = await select_abc_cells(mapped=mapped, cluster_ids=cluster_ids)
+    return await map_bcells(cohort=candidates, resolution=0.5)
 
 
 @app.function
@@ -553,6 +693,8 @@ def _():
     and [GSE242615](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE242615)
     processed inputs total about **120 MB**, below the ~20 GB subset guideline;
     the cell cap bounds computation and does not equalize original donor biology.
+    Each library is looked up in your asset store first and fetched from GEO
+    only when missing.
     These are B-cell-enriched samples, not an unbiased PBMC atlas.
 
     Global clustering → inspect independent ABC/B-lineage evidence → recluster
@@ -569,6 +711,11 @@ def _():
 
 @app.cell
 def _():
+    """Inputs: the six libraries (accession, donor, condition, reference, size) and the run controls.
+
+    `cap` is the per-donor cell cap, the one parameter that sets the subset's
+    size; `where` chooses this machine or the cluster, and the button submits.
+    """
     cap = mo.ui.number(
         start=250,
         stop=20000,
@@ -593,26 +740,35 @@ def _():
 
 @app.cell
 async def _(cap, global_run, where):
+    """Pass 1: submit the whole data-to-map workflow and wait for it.
+
+    `map_cohort` is a Flyte task that calls other tasks: it resolves the six
+    libraries from the asset store (fetching only what is missing), applies
+    per-donor QC and the cell cap, then runs the mapping chain, and returns
+    the global map asset. `dispatch` is the call that submits it: on the
+    cluster it labels the run with a key of the task, this file's code and
+    `cap`, so re-running this cell attaches to the run in flight or done, and
+    recovers a failed one, rather than starting over.
+    """
     mo.stop(
         not global_run.value,
         mo.md(
             "Press **Run six-donor B-cell map** to download and analyse the default subset."
         ),
     )
-    with mo.status.spinner(
-        title="Downloading six human libraries and running donor QC"
-    ):
-        raw_assets = await dispatch(where, prepare_bcell_inputs)
-        cohort = await dispatch(
-            where, assemble_bcell_cohort, raw_assets=raw_assets, cell_cap=int(cap.value)
-        )
-    with mo.status.spinner(title="Mapping B cells with Harmony and Leiden"):
-        global_asset = await dispatch(where, map_bcells, cohort=cohort, resolution=1.2)
-    return cohort, global_asset, raw_assets
+    with mo.status.spinner(title="Acquiring six libraries and mapping B cells"):
+        global_asset = await dispatch(where, map_cohort, cell_cap=int(cap.value))
+    return (global_asset,)
 
 
 @app.cell
 async def _(global_asset):
+    """Review gate: score every global cluster for B-lineage, ABC and counter-lineage evidence.
+
+    `abc_cluster_evidence` uses only the B, ABC and counter-lineage gene
+    panels, never CD68/NKG7/AREG. The suggested clusters preselect the picker;
+    the researcher confirms or changes them before pass 2.
+    """
     global_ad = sc.read_h5ad(await global_asset.fetch())
     evidence = abc_cluster_evidence(global_ad)
     _defaults = evidence.loc[evidence["abc_candidate"], "cluster"].tolist()
@@ -641,6 +797,12 @@ async def _(global_asset):
 
 @app.cell
 async def _(abc_picker, abc_run, global_asset, where):
+    """Pass 2: recluster the chosen ABC candidates through `recluster_abc`.
+
+    A researcher decision separates the passes: the clusters in the picker
+    are the input. They are sorted so the same choice gives the same run key
+    and re-running this cell recovers the same run.
+    """
     mo.stop(
         not abc_run.value,
         mo.md(
@@ -656,24 +818,25 @@ async def _(abc_picker, abc_run, global_asset, where):
     with mo.status.spinner(
         title="Rebuilding the ABC expression space and marker tests"
     ):
-        abc_input = await dispatch(
+        abc_asset = await dispatch(
             where,
-            select_abc_cells,
+            recluster_abc,
             mapped=global_asset,
-            cluster_ids=list(abc_picker.value),
+            cluster_ids=sorted(abc_picker.value),
         )
-        abc_asset = await dispatch(where, map_bcells, cohort=abc_input, resolution=0.5)
-    return abc_asset, abc_input
+    return (abc_asset,)
 
 
 @app.cell
 async def _(abc_asset):
+    """Load the pass-2 result from the asset store."""
     abc_ad = sc.read_h5ad(await abc_asset.fetch())
     return (abc_ad,)
 
 
 @app.cell
 def _(global_ad):
+    """Pass-1 results: donor QC table, UMAPs by cluster/donor/condition, marker panels and rankings."""
     import matplotlib.pyplot as plt
 
     global_plots = []
@@ -713,6 +876,11 @@ def _(global_ad):
 
 @app.cell
 def _(abc_ad, plt):
+    """Pass-2 results: UMAPs, and CD68/NKG7/AREG expression per Leiden group beside the other panels.
+
+    Read the subtype table as per-group detection fractions; it assigns no
+    subtype names.
+    """
     plots = []
     for _color in (
         "leiden",
@@ -759,6 +927,7 @@ def _(abc_ad, plt):
 
 @app.cell
 def _(abc_ad, global_ad):
+    """Donor composition of each ABC-candidate group, as counts and fractions (descriptive only)."""
     _all_counts = global_ad.obs.groupby("donor", observed=True).size()
     proportions = (
         abc_ad.obs.groupby(["donor", "condition", "leiden"], observed=True)
@@ -823,7 +992,102 @@ def _(abc_ad, global_ad):
 
 
 @app.cell
+def _(abc_ad, global_ad, panel_table):
+    """Set this run's key numbers beside what the paper reports, and say where they agree.
+
+    The paper's full text was not retrievable for this reanalysis, so its
+    values below are the ones its abstract, methods and figure legends state
+    in prose; per-subset cell counts, proportions and cluster sizes are not
+    available and no numeric agreement is claimed for them. Counts of groups
+    are compared as counts only: equal numbers do not make the groups the
+    same populations.
+    """
+    _audit = pd.DataFrame(json.loads(global_ad.uns["audit_json"]))
+    _lead = {}
+    for _gene in SUBTYPE_GENES:
+        _rows = panel_table[
+            (panel_table["gene"] == _gene) & panel_table["gene_present"]
+        ].dropna(subset=["fraction_expressing"])
+        if _rows.empty:
+            _lead[_gene] = None
+            continue
+        _top = _rows.sort_values("fraction_expressing", ascending=False).iloc[0]
+        _lead[_gene] = (
+            str(_top["cluster"]),
+            float(_top["fraction_expressing"]),
+            float(_rows["fraction_expressing"].median()),
+        )
+    _n_abc = abc_ad.obs["leiden"].nunique()
+    _distinct = len({v[0] for v in _lead.values() if v}) == len(SUBTYPE_GENES)
+    comparison = pd.DataFrame(
+        [
+            {
+                "quantity": "ABC subsets from reclustering",
+                "paper": "3: CD68, NKG7, AREG (abstract; Fig. 1C-D)",
+                "this run": f"{_n_abc} Leiden groups at resolution 0.5",
+                "reading": (
+                    "Same count, identities unestablished."
+                    if _n_abc == 3
+                    else "Different count; the notebook does not force three."
+                ),
+            },
+            {
+                "quantity": "Global clustering",
+                "paper": "Louvain, resolution 1.2 (Methods)",
+                "this run": f"Leiden, resolution 1.2: {global_ad.obs['leiden'].nunique()} groups",
+                "reading": "Algorithm differs (see Deviations); cluster numbers are not expected to match.",
+            },
+            {
+                "quantity": "Per-donor QC",
+                "paper": ">200 and <5,000 genes, <10,000 UMIs, <12% mt, <0.0001% Hb (Methods)",
+                "this run": f"{int(_audit['after_paper_numeric_qc'].sum()):,} of {int(_audit['input_cells'].sum()):,} input cells pass; {int(_audit['selected_cells'].sum()):,} kept after the cap",
+                "reading": "Bounds applied as written; the paper's retained counts are not available.",
+            },
+            {
+                "quantity": "Marker per subset",
+                "paper": "One of CD68, NKG7, AREG marks each subset (abstract)",
+                "this run": "; ".join(
+                    f"{g}: cluster {v[0]} ({v[1]:.0%} of cells, median {v[2]:.0%})"
+                    for g, v in _lead.items()
+                    if v
+                ),
+                "reading": (
+                    "Each marker is led by a different group."
+                    if _distinct
+                    else "The markers are not led by three distinct groups."
+                ),
+            },
+            {
+                "quantity": "Cells per subset, subset proportions",
+                "paper": "Not retrievable",
+                "this run": f"{len(abc_ad):,} ABC-candidate cells in total",
+                "reading": "No numeric comparison made.",
+            },
+            {
+                "quantity": "hdWGCNA modules, metabolic programmes, mouse experiments (Fig. 2 onward)",
+                "paper": "Reported",
+                "this run": "Not run",
+                "reading": "Outside this notebook.",
+            },
+        ]
+    )
+    mo.vstack(
+        [
+            mo.md(
+                "## Comparison with the paper\n\nPaper values are cited to where the "
+                "paper states them; this run's are computed from the stored results above. "
+                "The subset (six donors, capped cells) and the deviations below limit "
+                "what any difference means."
+            ),
+            mo.ui.table(comparison, selection=None),
+        ]
+    )
+    return (comparison,)
+
+
+@app.cell
 def _():
+    """Deviations from the paper and limits of this subset, one row per step."""
     mo.vstack(
         [mo.md("## Deviations and limits"), mo.ui.table(DEVIATIONS, selection=None)]
     )
@@ -833,8 +1097,6 @@ def _():
 def _(
     abc_ad,
     abc_asset,
-    abc_input,
-    cohort,
     cluster_support,
     evidence,
     global_ad,
@@ -846,8 +1108,8 @@ def _(
     panel_table,
     plots,
     proportions,
-    raw_assets,
 ):
+    """Export: every table, the plots, and a manifest of inputs, assets, parameters and versions."""
     import io
     import zipfile
 
@@ -870,27 +1132,10 @@ def _(
         },
         "assets": [
             {"role": r, "cid": a.cid, "sample_id": a.sample_id}
-            for r, a in [
-                ("cohort", cohort),
-                ("global", global_asset),
-                ("abc_input", abc_input),
-                ("abc", abc_asset),
-            ]
-            + [("raw", a) for a in raw_assets]
+            for r, a in [("global", global_asset), ("abc", abc_asset)]
         ],
-        "notebook_versions": {
-            p: importlib.metadata.version(p)
-            for p in (
-                "stargazer-bio",
-                "scanpy",
-                "harmonypy",
-                "anndata",
-                "numpy",
-                "pandas",
-                "marimo",
-                "flyte",
-            )
-        },
+        "raw_and_qc_cids": json.loads(global_ad.uns["audit_json"]),
+        "notebook_versions": {p: importlib.metadata.version(p) for p in TOOL_VERSIONS},
         "sdk_task_versions": "SDK tasks run in scrna_env; preserve Flyte image/run identity for exact deployment provenance.",
         "deviations": DEVIATIONS,
     }
@@ -938,6 +1183,48 @@ def _(
         ]
     )
     return (analysis_archive,)
+
+
+@app.cell
+def _(analysis_archive):
+    """Attribution: the paper, the data, the tools, and what this reanalysis is and is not."""
+    _versions = {p: importlib.metadata.version(p) for p in TOOL_VERSIONS}
+    mo.md(f"""
+    ## Attribution
+
+    **Paper reanalysed.** Stylianakis E., Bissinger C., Weinmann-Menke J.,
+    Hoevelmeyer N. *Single cell mapping reveals phenotypic, immunometabolic and
+    functional heterogeneity among age-associated B cells in systemic lupus
+    erythematosus and aging.* bioRxiv, v1, posted 26 November 2026.
+    [doi:10.64898/2026.11.23.767014](https://doi.org/10.64898/2026.11.23.767014).
+    License CC-BY-NC-ND 4.0. No figures or text of the paper are reproduced
+    here.
+
+    **Data.** Human B-cell-enriched 10x libraries from
+    [GSE163121](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE163121)
+    (GSM4972213-GSM4972217) and
+    [GSE242615](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE242615)
+    (GSM7766340), public in NCBI GEO and used under their original terms.
+    Input sizes and checksums are in the exported manifest.
+
+    **Code.** No code from the authors was used; the analysis is
+    reimplemented from the methods text.
+
+    **What this is.** An independent reanalysis, not endorsed by the authors,
+    of a bounded human subset: six donors, at most {int(DEFAULT_CELL_CAP):,}
+    retained cells per donor by default, global B-cell map then ABC-candidate
+    subclustering. It does not reproduce the mouse experiments, hdWGCNA,
+    trajectory or metabolic analyses. Deviations: Harmony for Seurat
+    integration, Scrublet for DoubletFinder, Leiden for Louvain, SDK
+    normalization and an exploratory ABC gate; see the table above.
+
+    **Software.** Versions this run used: {", ".join(f"{k} {v}" for k, v in _versions.items())}.
+    The notebook pod's image was the Stargazer image for commit `a14f5fc7`;
+    its tasks run on images built from this file's header with stargazer-bio
+    from the same release as the pod. Notebook code follows the repository
+    license.
+    """)
+    return
 
 
 if __name__ == "__main__":
