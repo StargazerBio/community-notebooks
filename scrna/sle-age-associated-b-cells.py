@@ -995,10 +995,9 @@ def _(abc_ad, global_ad):
 def _(abc_ad, global_ad, panel_table):
     """Set this run's key numbers beside what the paper reports, and say where they agree.
 
-    The paper's full text was not retrievable for this reanalysis, so its
-    values below are the ones its abstract, methods and figure legends state
-    in prose; per-subset cell counts, proportions and cluster sizes are not
-    available and no numeric agreement is claimed for them. Counts of groups
+    The paper's values below are the ones its abstract and methods state;
+    per-subset cell counts, proportions and cluster sizes are not compared
+    here and no numeric agreement is claimed for them. Counts of groups
     are compared as counts only: equal numbers do not make the groups the
     same populations.
     """
@@ -1059,7 +1058,7 @@ def _(abc_ad, global_ad, panel_table):
             },
             {
                 "quantity": "Cells per subset, subset proportions",
-                "paper": "Not retrievable",
+                "paper": "Not compared",
                 "this run": f"{len(abc_ad):,} ABC-candidate cells in total",
                 "reading": "No numeric comparison made.",
             },
