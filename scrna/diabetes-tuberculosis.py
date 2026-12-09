@@ -154,11 +154,11 @@ with app.setup:
         },
         {
             "step": "Replicates",
-            "detail": "Four hashtag channels retained. Maximum-signal, ratio and count rules are heuristic diagnostics; no validated mouse identities or replicate-level significance claimed.",
+            "detail": "Four hashtag channels retained. The paper assigns replicate identity with 'custom functions' and states no rule (p. 18); the authors' script takes the maximum channel. Maximum-signal, ratio and count rules here are heuristic diagnostics; no validated mouse identities or replicate-level significance claimed.",
         },
         {
             "step": "QC and doublets",
-            "detail": "Strict author-script numeric filters on original RNA counts; no automatic Scrublet removal. Hashtag ambiguity is reported and retained. No additional doublet detector is implemented.",
+            "detail": "Strict author-script numeric filters on original RNA counts: the script keeps genes > 1000 and < 7000, counts > 1500 and < 20000, mitochondrial fraction < 5%, where the paper's text gives 1000-7000, 1500-20000 and \u2264 5 (p. 17). Neither the paper nor the script describes doublet removal; none is applied here. Hashtag ambiguity is reported and retained.",
         },
         {
             "step": "Gene filtering",
@@ -166,15 +166,15 @@ with app.setup:
         },
         {
             "step": "Normalization",
-            "detail": "SDK Scanpy normalize_total default median-count target on the pooled cohort, then log1p, instead of Seurat per-library LogNormalize (default 10,000) and ScaleData.",
+            "detail": "SDK Scanpy normalize_total default median-count target on the pooled cohort, then log1p, instead of Seurat per-library LogNormalize with scale factor 10,000 and ScaleData with maximum value 10 (p. 17).",
         },
         {
             "step": "Integration",
-            "detail": "No Seurat anchor integration or gene scaling. Library-aware HVG selection is not batch correction; joint UMAP/clusters may reflect technical effects.",
+            "detail": "No Seurat anchor integration (FindIntegrationAnchors and IntegrateData, p. 17) or gene scaling. Library-aware HVG selection is not batch correction; joint UMAP/clusters may reflect technical effects.",
         },
         {
             "step": "Clustering",
-            "detail": "2,000 HVGs, 30 PCs, 15 neighbors, Scanpy igraph Leiden resolution 0.75 and two iterations; author Seurat clustering is not identical.",
+            "detail": "2,000 HVGs, 30 PCs, 15 neighbors, Scanpy igraph Leiden resolution 0.75 and two iterations; author Seurat clustering is not identical. One clustering level only: the paper annotates three major types with ScType, then subsets the lymphoid and myeloid cells and reclusters them (p. 17).",
         },
         {
             "step": "Biology",
@@ -885,12 +885,14 @@ def _(coverage, expression, fractions, markers, mo):
 def _(expression, mo, study_manifest):
     """Set this analysis beside what the paper reports.
 
-    The paper's values come from the bioRxiv v4 text (page numbers are the
-    preprint's own), the GEO series record (design) and the authors' public
-    scripts (clustering parameters). Each direction below is the
+    The paper's values come from the bioRxiv v4 text and figures (page numbers
+    are the preprint's printed ones: the page whose text reports a value, or,
+    where stated, the page of the figure itself), the GEO series record
+    (design) and the authors' public scripts (clustering parameters). Each direction below is the
     descriptive difference in this notebook's two pooled libraries (TB minus
     diabetes-TB, fraction of T-cell candidate cells detecting the genes), with
-    no test behind it.
+    no test behind it. Cell numbers marked "about" were read from the bar
+    lengths of Fig. 5E, which has no printed values.
     """
 
     def _detected(panel, gene=None):
@@ -902,10 +904,12 @@ def _(expression, mo, study_manifest):
         _mean = _rows.groupby("condition").fraction_detected.mean()
         return _mean.get("TB", np.nan), _mean.get("Diabetes-TB", np.nan)
 
-    def _row(claim, source, panel, gene=None, higher_in_dmtb=True):
+    def _row(claim, source, panel, gene=None, higher_in_dmtb=None):
         _tb, _dmtb = _detected(panel, gene)
         _delta = _dmtb - _tb
-        if np.isnan(_delta):
+        if higher_in_dmtb is None:
+            _verdict = "no matching paper value"
+        elif np.isnan(_delta):
             _verdict = "not measurable here"
         elif (_delta > 0) == higher_in_dmtb:
             _verdict = "same direction"
@@ -922,23 +926,29 @@ def _(expression, mo, study_manifest):
     _comparison = pd.DataFrame(
         [
             _row(
-                "Fewer Th1 cells",
-                "v4 abstract (p. 2); Fig. 5E (p. 8)",
+                "Fewer Th1 cells: about 523 of 5,747 TB cells and 268 of 5,888 DM-TB cells",
+                "v4 abstract (p. 2); text (p. 8); Fig. 5E bars (p. 33)",
                 "Th1-associated",
                 higher_in_dmtb=False,
             ),
             _row(
-                "Reduced type-II interferon",
-                "v4 abstract (p. 2); Fig. 6D-E (p. 10)",
+                "Reduced type-II interferon: lower CellChat IFN-II signaling (a lower circulating IFN-γ rise is also reported, without a stated test)",
+                "v4 abstract (p. 2); Fig. 6D-E (p. 10); Fig. 2G (p. 4), discussion (p. 11)",
                 "Th1-associated",
                 gene="Ifng",
                 higher_in_dmtb=False,
             ),
             _row(
-                "Elevated Th17 responses",
-                "v4 title; Fig. 5E (p. 8)",
+                "Elevated Th17: about 48 of 5,747 TB cells and 157 of 5,888 DM-TB cells",
+                "v4 title (p. 1); text (p. 8); Fig. 5E bars (p. 33)",
                 "Th17-associated",
                 higher_in_dmtb=True,
+            ),
+            _row(
+                "No Il17a transcript result (serum IL-17A is described as elevated in DM and DM-TB on p. 4 and in TB and DM-TB on p. 5; no TB versus DM-TB statement)",
+                "Fig. 2G (pp. 4-5)",
+                "Th17-associated",
+                gene="Il17a",
             ),
             _row(
                 "Increased IL-16 signaling",
@@ -949,13 +959,18 @@ def _(expression, mo, study_manifest):
         ]
     )
     _limits = study_manifest["numeric_qc"]
-    # Fig. 5A, p. 8: post-QC cells, in the order the text names the groups.
+    # p. 8 text: post-QC cells, in the order the text names the groups.
     _paper_cells = {"TB": 5747, "Diabetes-TB": 5888}
     _run_cells = {r["condition"]: r["post_numeric_qc"] for r in study_manifest["qc"]}
     _cells_reading = (
-        "the same counts, cell for cell"
-        if _run_cells == _paper_cells
-        else "not the same counts"
+        "the same counts" if _run_cells == _paper_cells else "not the same counts"
+    )
+    # Fig. 5E: eight T-cell subtypes summed (read from bar lengths, about).
+    _paper_t = {"TB": 3570, "Diabetes-TB": 4270}
+    _gate_cells = (
+        expression[expression.scope == "T-cell candidate gate"]
+        .groupby("condition")
+        .cells.max()
     )
     mo.vstack(
         [
@@ -969,41 +984,78 @@ def _(expression, mo, study_manifest):
                 a matching direction is consistent with the paper's claim,
                 not a reproduction of it. The paper's Th1 and Th17 populations
                 come from its own annotation and integration, which this
-                notebook does not repeat; Il16 expression is not CellChat
-                signaling. The paper's IFN-II reduction is CellChat signalling
-                strength (Fig. 6D-E, p. 10), not Ifng detection; the paper
-                states no Il17a result.
+                notebook does not repeat. The paper's Th1 cells are
+                Cd4+ Tbx21+ Ifng+ and its Th17 cells Cd4+ Rorc+ Il17ra+ Il23r+
+                (p. 5; Fig. 5D shows Tbx21, Ifng, Rorc and Il23r); the panels
+                here share Tbx21, Ifng and Rorc, add Cxcr3, Il17a, Il17f and
+                Ccr6, and do not measure Il17ra or Il23r. Il16 expression is not
+                CellChat signaling. The paper's IFN-II reduction is CellChat
+                signaling (Fig. 6D-E, p. 10), and its other interferon-γ
+                result is the serum protein (Fig. 2G); neither is Ifng
+                transcript detection in lung T-cell candidates. The paper
+                reports no Il17a transcript result, so that row has nothing to
+                agree or differ with.
 
                 **Design.** The GEO series record describes four conditions with
-                four hashtag-pooled biological replicates each (measured, GEO).
-                This notebook reads two of the pooled libraries (TB and
-                diabetes-TB), with the hashtag channels audited but not resolved
-                into mice.
+                four hashtag-pooled biological replicates each (measured, GEO);
+                the paper says the same for each study group (p. 18). This
+                notebook reads two of the pooled libraries (TB and diabetes-TB),
+                with the hashtag channels audited but not resolved into mice.
+                The paper assigns replicate identity with custom functions
+                and states no rule (p. 18), so there is no hashtag number to
+                compare.
 
                 **Cells.** After QC the paper reports 5,747 TB and 5,888
-                DM-TB cells (Fig. 5A, p. 8). This run's QC, with the same
-                limits, kept {_run_cells.get("TB", 0):,} and
+                DM-TB cells (p. 8 text, citing Fig. 5A and Supplementary Fig. S3;
+                Fig. 5A itself is the experiment schematic). The "Cells in each
+                dataset" bars of Fig. 5E sum to about the same totals, near
+                5,740 and 5,880 read from the bars. This run's QC, with the
+                same limits, kept {_run_cells.get("TB", 0):,} and
                 {_run_cells.get("Diabetes-TB", 0):,}: {_cells_reading}. Counts
                 that match say the QC agrees; they don't say the same cells
                 were kept. The selected counts in the QC table are after the
                 per-library cap.
 
-                **Settings.** The author scripts filter cells at
-                {_limits["genes_gt"]} < genes < {_limits["genes_lt"]},
-                {_limits["counts_gt"]} < counts < {_limits["counts_lt"]} and
-                mitochondrial fraction < {_limits["mt_pct_lt"]}%, as the paper's
-                methods state (p. 17), then use 2,000 variable genes, 30 PCs
-                and clustering resolution 0.75 (measured, script text; the
-                paper's methods do not give these three).
-                This notebook applies the same limits and values; it differs in
-                normalization, integration and doublet handling (deviations table
-                above).
+                **T-lineage cells.** The eight T subtypes of Fig. 5E sum to
+                about {_paper_t["TB"]:,} TB and {_paper_t["Diabetes-TB"]:,}
+                DM-TB cells; this notebook's gate (at least two of Cd3d, Cd3e
+                and Trac detected) holds {_gate_cells.get("TB", 0):,} and
+                {_gate_cells.get("Diabetes-TB", 0):,}. The gate and the paper's
+                annotation are different definitions, and the paper's NKT
+                Cd160+ group (Cd3d+ in its diabetes comparison, p. 5; about 54
+                TB and 179 DM-TB cells in Fig. 5E) is outside those eight, so
+                this is context, not a test of agreement.
 
-                **Not compared.** The paper's 15 annotated cell types (p. 8),
-                M1 macrophage fractions, TNF-response and pathway results
-                come from annotation, CellChat, SCENIC and GSEA, which this
-                notebook does not run; its clusters are unannotated Leiden
-                clusters.
+                **Settings.** The paper's methods give cell filters of
+                1000-7000 genes, 1500-20000 counts and mitochondrial fraction
+                ≤ 5% (p. 17), without saying whether the ends are
+                included. The author scripts apply them as strict
+                inequalities, {_limits["genes_gt"]} < genes < {_limits["genes_lt"]},
+                {_limits["counts_gt"]} < counts < {_limits["counts_lt"]} and
+                mitochondrial fraction < {_limits["mt_pct_lt"]}%, which is what
+                this notebook applies, so its mitochondrial limit is the
+                script's and not the text's ≤ 5. The paper's methods do not
+                give the 2,000 variable genes, 30 PCs or clustering resolution
+                0.75; those are the script's (measured, script text). It
+                normalizes with scale factor 10,000, integrates with anchors
+                and reclusters the lymphoid and myeloid cells after ScType
+                annotation (p. 17). This notebook applies the same cell limits
+                and values; it differs in normalization, integration,
+                clustering levels, and has no doublet step, which neither the
+                paper nor the script describes (deviations table above).
+
+                **Not compared.** The paper's 15 annotated cell types (p. 8;
+                Fig. 5E labels 16, including an NK Pro group, and the text
+                lists NK Cd160+ cells among the myeloid subtypes), the M1
+                macrophage count (about 1,085 TB and 660 DM-TB in Fig. 5E),
+                the differential expression (1,631 genes in M1 macrophages,
+                728 in CD4+ CTLs; p. 8), pseudobulk DESeq2 (p. 18, which says the counts
+                are summed "for each study group" although the samples are
+                the four replicates per group), SCENIC, CellChat
+                and GSEA results, and its serum, flow, bacterial-load and
+                histology data (Figs. 1, 2 and 7). This notebook runs none of
+                them: its clusters are unannotated Leiden clusters, and the
+                paper reports no Seurat cluster count to set beside them.
                 """
             ),
             mo.ui.table(_comparison, selection=None),
