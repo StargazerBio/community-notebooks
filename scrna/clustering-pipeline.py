@@ -332,26 +332,41 @@ def _():
     n_genes_slider = mo.ui.slider(
         start=500, stop=5000, step=250, value=2000, label="Top variable genes"
     )
+    run_preprocess = mo.ui.run_button(label="Run preprocess")
     mo.vstack(
         [
             mo.md(
                 """
                 ## 4. Run `preprocess` in Parallel
 
-                These two parameters feed the expensive stage. Adjusting
-                either re-runs `preprocess` for every selected sample;
-                changing only the resolution further down does not.
+                These two parameters feed the expensive stage. Press
+                **Run preprocess** to run it for every selected sample,
+                and again after changing a parameter, the samples or where
+                it runs. Changing only the resolution further down
+                doesn't need it.
+
+                Preprocessing needs about 6 GB of memory per sample. In a
+                hosted workspace, run it on the cluster.
                 """
             ),
             mo.hstack([max_mt_slider, n_genes_slider], justify="start"),
+            run_preprocess,
         ]
     )
-    return max_mt_slider, n_genes_slider
+    return max_mt_slider, n_genes_slider, run_preprocess
 
 
 @app.cell
-async def _(dispatch, max_mt_slider, n_genes_slider, raw_assets, where):
-    """Fan out preprocess across selected samples with asyncio.gather."""
+async def _(dispatch, max_mt_slider, n_genes_slider, raw_assets, run_preprocess, where):
+    """Fan out preprocess across selected samples with asyncio.gather.
+
+    Waits for **Run preprocess**: run on load, a hosted workspace would start
+    the whole pipeline in its own process before anyone chose where to run.
+    """
+    mo.stop(
+        not run_preprocess.value,
+        mo.md("Press **Run preprocess** to start."),
+    )
     with mo.status.spinner(
         title=f"Preprocessing {len(raw_assets)} sample(s) in parallel..."
     ):
