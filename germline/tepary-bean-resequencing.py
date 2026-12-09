@@ -37,8 +37,8 @@ An independent reanalysis of the public resequencing data behind
 doi:10.64898/2026.11.24.768977. The default run takes one ENA run through
 fastp, BWA-MEM, duplicate removal and GATK HaplotypeCaller on a 1 Mb
 interval, then joint-genotypes and hard-filters it; larger panels are opt-in.
-The GWAS section needs phenotypes the study has not published, so it runs on
-inputs you supply and nothing in it is simulated.
+The GWAS section runs on phenotypes and a callset you supply, and nothing
+in it is simulated.
 """
 
 import marimo
@@ -266,7 +266,8 @@ def snp_filters(preset: str) -> list[tuple[str, str]]:
     -12.5 and -8). The two disagree, so both are offered rather than one
     being silently corrected. Read as printed, the positive rank-sum cutoffs
     fail most sites that carry those annotations (they centre near zero),
-    which may be lost minus signs, but the paper does not say so.
+    which may be lost minus signs, but the paper does not say so. The
+    default is `authors-code`: it is what the authors' own pipeline ran.
     """
     if preset == "paper":
         return [
@@ -901,6 +902,8 @@ async def finish_tepary_cohort(
             "fastp defaults, not batch-specific upstream trimming/dedup parameters",
             "sambamba duplicate removal; upstream also documents Picard marking and unique-mapping alternatives",
             "independent filter tags; missing annotations follow GATK defaults (not a failure)",
+            "reference is LegumeInfo's copy of the Phytozome Pacutifolius v1.0 (Frijol Bayo) assembly, with LegumeInfo's contig names; the paper names it G40001",
+            "no mapping-quality or unique-mapping filter; the paper (p. 5) applies a sambamba filter",
         ],
     }
     provenance_path = output / "provenance.json"
@@ -916,7 +919,7 @@ async def tepary_resequencing(
     mode: str,
     interval: str,
     cohort_id: str,
-    preset: str = "paper",
+    preset: str = "authors-code",
     population_filters: bool = False,
 ) -> Variants:
     """The resequencing workflow: reference, per-sample calling, then the cohort callset.
@@ -2173,7 +2176,7 @@ async def tepary_gwas(
             "Centered kinship uses full-panel SNPs; trait tests use its matching principal submatrix.",
             "PCA uses PLINK 50-SNP windows, step 5, r2 0.2; these are implementation defaults.",
             "EMMAX reuses GEMMA centered K and identical samples/covariates; method concordance is not independent replication.",
-            "Default rank offset 0.5, thresholds and locus windows are configurable assumptions, not verified paper settings.",
+            "Defaults match the paper on MAF 0.05, centred kinship, per-trait Bonferroni and the 250 kb lead distance (pp. 12-14); they differ on the test (paper: likelihood-ratio, here Wald) and call rate (paper: above 0.8, here missing fraction at most 0.3). The rank-offset 0.5 and the LD radius are assumptions the paper does not give.",
             "Lead LD spans are window-limited, mean-imputed, trait-sample-matched and adjusted for five PCs.",
             "No maximum lead count: every significant lead from the grouping heuristic is processed.",
             "Gene intersections use GFF coordinates only; no gene, functional effect or causal claim is forced.",
@@ -2248,8 +2251,9 @@ def _():
     writes the rank-sum cutoffs as **-12.5** and **-8**. The paper and its code
     therefore disagree on the filter, and the paper's own INDEL expression
     (`ReadPosRankSum < 20.0`) differs from the code's (`< -20.0`) in the same
-    way. This notebook offers both; the default is the paper's expression as
-    printed. Because rank-sum annotations centre near zero, positive cutoffs
+    way. This notebook offers both. The default is the authors' code, which is
+    what their pipeline ran; the `paper` option is the expression as printed
+    on p. 5. Because rank-sum annotations centre near zero, positive cutoffs
     would fail most sites that carry them, so the printed signs may be a
     typesetting loss; the paper does not say, and neither reading is corrected
     here.
@@ -2274,9 +2278,13 @@ def _():
       know of; the notebook pins 1.0.1.
     - Filters are separate tags, not one compound expression; INDELs are not
       filtered.
-    - The reference is the LegumeInfo copy of the Frijol Bayo assembly. The
-      paper names the reference G40001 (p. 5), and LegumeInfo's README lists
-      the Frijol Bayo seed source as G40001-Seq (PI 692269).
+    - The reference is LegumeInfo's copy of the Frijol Bayo assembly, with
+      LegumeInfo's contig names. The paper names the reference G40001 (p. 5).
+      LegumeInfo's README lists the Frijol Bayo seed source as G40001-Seq
+      (PI 692269), cites Moghaddam et al. 2021 and gives the Phytozome
+      Pacutifolius v1.0 record as its source, which is the file name the
+      authors' code uses. That makes them the same assembly by provenance;
+      the files were not compared byte for byte, so it is an inference.
 
     The GWAS section (below) continues from a callset and phenotypes you
     supply; raw-image segmentation and VEP consequence prediction are outside
@@ -2336,10 +2344,10 @@ def _(ena_rows):
     cohort_input = mo.ui.text(value="tepary-smoke", label="Unique cohort ID")
     filter_picker = mo.ui.dropdown(
         options={
-            "Paper as printed: positive rank-sum cutoffs, no SOR": "paper",
             "Authors' code: signed rank-sum cutoffs + SOR": "authors-code",
+            "Paper as printed (p. 5): positive rank-sum cutoffs, no SOR": "paper",
         },
-        value="Paper as printed: positive rank-sum cutoffs, no SOR",
+        value="Authors' code: signed rank-sum cutoffs + SOR",
         label="Hard filters",
     )
     population = mo.ui.checkbox(
@@ -2522,7 +2530,9 @@ async def _(ena_rows, result):
         "Same expression as the paper's, as printed (p. 5)."
         if _provenance["filter_preset"] == "paper"
         else "The authors' code, not the paper's printed expression: it adds SOR > 3 "
-        "and uses negative rank-sum cutoffs. The paper and its code disagree."
+        "and uses negative rank-sum cutoffs. The paper and its code disagree; the "
+        "printed positive cutoffs would fail most sites with those annotations, so "
+        "the authors' code is the default."
     )
     mo.vstack(
         [
@@ -2620,8 +2630,8 @@ async def _(ena_rows, result):
                         "paper": "pp. 2, 23, 27 and 28; Bonferroni threshold -log10 P = 8.07 "
                         "(p. 14); 216 to 252 accessions per trait (p. 23)",
                         "this notebook": "not run",
-                        "reading": "Needs the study's phenotype tables, which are not "
-                        "available here; the GWAS section below runs only on files you "
+                        "reading": "Needs the phenotype matrix the paper lists at Dryad (pp. 14, 41); "
+                        "the GWAS section below runs only on files you "
                         "supply. Its defaults and where they differ from the paper's "
                         "methods are listed at the start of that section.",
                     },
@@ -2641,10 +2651,12 @@ def _():
     # Phenotypes → drought GWAS → candidate loci
 
     This section runs independently of the resequencing controls and needs
-    files the study has not published: the phenotype tables are promised in its
-    [Dryad deposit](https://doi.org/10.5061/dryad.9w0vt4bwb), which is not
-    available, so nothing here ran on study data and none of its resource sizes
-    are measured. Supply an existing Frijol Bayo VCF (the authors' processed VCF
+    files you supply. The paper's Data availability statement (pp. 14 and 41)
+    says the phenotype matrix, the 6,912,813-SNP VCF, the 6,140,834-SNP
+    filtered set and the analysis scripts are deposited at
+    [Dryad](https://doi.org/10.5061/dryad.9w0vt4bwb); on 2026-12-09 that DOI
+    did not resolve, so nothing here ran on study data and
+    none of its resource sizes are measured. Supply an existing Frijol Bayo VCF (the authors' processed VCF
     or this notebook's genome-wide callset), phenotype CSV/TSV, accession mapping
     and trait manifest. Files are stored as assets before the run is submitted,
     and are never replaced with simulated observations. The run is the
@@ -3021,7 +3033,9 @@ def _():
     [Tepary-Genomic-Studies](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/tree/{SOURCE_COMMIT})
     at commit `{SOURCE_COMMIT[:7]}`, and the
     [phenotyping pipeline](https://github.com/aparnahorti/BTI_Tepary_Bean_Phenotyping_Pipeline)
-    for the phenotype inputs. The study's phenotype tables are not public, so
+    for the phenotype inputs. The phenotype matrix and SNP VCFs are listed in the paper's
+    Data availability statement (pp. 14 and 41) as deposited at Dryad,
+    [doi:10.5061/dryad.9w0vt4bwb](https://doi.org/10.5061/dryad.9w0vt4bwb);
     the GWAS section has not been run on study data.
 
     **This is an independent reanalysis, not endorsed by the authors.** It runs
