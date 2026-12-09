@@ -43,6 +43,25 @@ as VQSR's `known` resource.
 
 `crop_variant_discovery` takes a build and sample IDs; each parameter of the
 repo's scripts is one of its arguments, with the B. napus values as defaults.
+
+**Test data.** The notebook's pods are sized for a small run: tick the
+"Test data" checkbox to use one chromosome (C06) of the B. oleracea build
+`W03`: build `W03_C06`, samples `<accession>_C06` (3 of case study 2's 7,
+about 2x depth), one contig shard, and VQSR without MQ and MQRankSum, which
+are constant on it (GATK refuses an annotation with no variance). Make that
+data from the full build with `subset_to_contig`, which maps each sample in
+its own pod and keeps the pairs on the contig:
+
+    python crop-gmm.py subset_to_contig '{"build": "W03",
+      "sample_ids": ["SRR24208602", "SRR24208603", "SRR24208616"],
+      "contig": "C06", "new_build": "W03_C06"}'
+
+**Full case study 2.** Store the reads of its 7 accessions (SRR24208602-605,
+607, 608, 616), the `W03` reference and the `snp_array` known sites; leave the
+checkbox off, pick the "B. oleracea (case study 2)" preset, the `W03` build
+and all 7 samples, and set the contig shards to 100, as the repo splits the
+reference. Then raise the pods' resources as the comment in the setup block
+says.
 """
 
 import marimo
@@ -52,6 +71,7 @@ app = marimo.App(width="medium")
 
 with app.setup:
     import asyncio
+    import shlex
     from pathlib import Path
 
     import flyte
@@ -66,6 +86,8 @@ with app.setup:
         Variants,
     )
     from stargazer.assets import (
+        AlignerIndex,
+        AlignmentIndex,
         KnownSitesIndex,
         ReferenceIndex,
         VariantsIndex,
@@ -81,7 +103,6 @@ with app.setup:
         apply_vqsr,
         base_recalibrator,
         bwa_index,
-        bwa_mem,
         bwa_mem2_index,
         bwa_mem2_mem,
         create_sequence_dictionary,
@@ -105,14 +126,50 @@ with app.setup:
     # above (GATK, BWA, samtools, bcftools, fastp, scikit-learn). The SDK's
     # tasks it calls run on `gatk_env`. GATK's JVM sizes its heap from the
     # memory limit; raise it for VariantRecalibrator on large cohorts.
-    crop_env = flyte.TaskEnvironment(
-        name="crop-gmm",
-        description="GATK, BWA, bcftools, fastp and scikit-learn for crop VQSR",
-        image=notebook_image(__file__, "stargazer-crop-gmm"),
-        resources=flyte.Resources(cpu=2, memory=("4Gi", "16Gi"), disk="50Gi"),
+    crop_image = notebook_image(__file__, "stargazer-crop-gmm")
+
+    # Pod sizes, for the test data (one chromosome, about 2x depth). `crop_wgs_env`
+    # runs fastp and BWA on THREADS threads; the single-threaded Picard and GATK
+    # steps on the BAM get `bam_resources` (a JVM heap of a quarter of the
+    # limit), and each HaplotypeCaller shard, which fetches the whole BAM,
+    # `shard_resources`.
+    #
+    # For a whole genome at depth (~100x of 630 Mb: ~25 GB of reads and a ~40 GB
+    # BAM on disk at once, the sizes this notebook first shipped with), set:
+    #   THREADS = 16
+    #   wgs_resources   = flyte.Resources(cpu=16, memory=("24Gi", "64Gi"), disk="300Gi")
+    #   bam_resources   = flyte.Resources(cpu=2, memory=("8Gi", "32Gi"), disk="300Gi")
+    #   shard_resources = flyte.Resources(cpu=4, memory=("8Gi", "16Gi"), disk="150Gi")
+    #   `crop_env` below: memory=("4Gi", "16Gi"), disk="50Gi"
+    # and in `bwa_mem_sorted` `samtools sort -@ 4 -m 2G`, in
+    # `haplotype_caller_shard` `--native-pair-hmm-threads 4`. 16 CPUs needs a
+    # node pool that large; the cluster this was tested on has up to ~7.6 per node.
+    THREADS = 4
+    wgs_resources = flyte.Resources(cpu=4, memory=("6Gi", "12Gi"), disk="20Gi")
+    bam_resources = flyte.Resources(cpu=2, memory=("4Gi", "8Gi"), disk="20Gi")
+    shard_resources = flyte.Resources(cpu=2, memory=("4Gi", "8Gi"), disk="20Gi")
+    # `subset_to_contig` maps each sample against the whole genome (a ~1.1 GB
+    # index) to find the pairs on one contig: BWA on 7 threads, as many CPUs as
+    # the largest node pool here can give a pod.
+    subset_resources = flyte.Resources(cpu=7, memory=("8Gi", "16Gi"), disk="30Gi")
+    crop_wgs_env = flyte.TaskEnvironment(
+        name="crop-gmm-wgs",
+        description="fastp and BWA for crop samples",
+        image=crop_image,
+        resources=wgs_resources,
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
         depends_on=[gatk_env],
+    )
+
+    crop_env = flyte.TaskEnvironment(
+        name="crop-gmm",
+        description="GATK, BWA, bcftools, fastp and scikit-learn for crop VQSR",
+        image=crop_image,
+        resources=flyte.Resources(cpu=2, memory=("4Gi", "8Gi"), disk="20Gi"),
+        env_vars=STARGAZER_ENV_VARS,
+        secrets=STARGAZER_SECRETS,
+        depends_on=[gatk_env, crop_wgs_env],
     )
 
     BWA_INDEX_EXTENSIONS = (".amb", ".ann", ".bwt", ".pac", ".sa")
@@ -146,6 +203,15 @@ with app.setup:
 
     # Training tiers, best first, named as the R scripts name their clusters.
     TIER_NAMES = ["very_good", "good", "medium"]
+
+    # The test data: one chromosome of the B. oleracea build `W03`, with each
+    # sample's read pairs on it stored as `<sample_id>_<contig>`, made by
+    # `subset_to_contig` (see the notebook's test-data switch). MQ is a constant 60
+    # on reads kept at MAPQ >= 20, and MQRankSum needs heterozygous sites, so VQSR
+    # can't use either on it: GATK refuses an annotation without variance.
+    TEST_CONTIG = "C06"
+    TEST_BUILD = "W03_C06"
+    TEST_ANNOTATIONS = ["QD", "FS", "SOR", "ReadPosRankSum"]
 
     # The case studies' parameters: the repo's R clustering scripts (k, the
     # posterior cutoffs, the subset size) and VQSR scripts (priors,
@@ -207,7 +273,7 @@ async def prepare_crop_reference(build: str, aligner: str = "bwa") -> Reference:
 
 
 @app.function
-@crop_env.task
+@crop_wgs_env.task
 async def fastp_trim(r1: R1, r2: R2) -> tuple[R1, R2]:
     """Trim a read pair with fastp: adapters detected for PE, base correction on.
 
@@ -225,7 +291,7 @@ async def fastp_trim(r1: R1, r2: R2) -> tuple[R1, R2]:
             "-o", out1, "-O", out2,
             "--detect_adapter_for_pe",
             "--correction",
-            "--thread", 8,
+            "--thread", THREADS,
             "--json", output_dir / "fastp.json",
             "--html", output_dir / "fastp.html",
         ],
@@ -243,6 +309,42 @@ async def fastp_trim(r1: R1, r2: R2) -> tuple[R1, R2]:
     trimmed_r2.keyvalues["trimmed_by"] = "fastp"
     await client.upload(trimmed_r2, out2)
     return trimmed_r1, trimmed_r2
+
+
+@app.function
+@crop_wgs_env.task
+async def bwa_mem_sorted(
+    ref: Reference, r1: R1, r2: R2 | None = None, read_group: dict[str, str] = {}
+) -> Alignment:
+    """BWA-MEM on 16 threads straight into a coordinate-sorted, indexed BAM.
+
+    The SDK's `bwa_mem` runs 4 threads and leaves sorting to `sort_sam`, a
+    day's work on a whole genome at depth; this does both in one pod.
+    """
+    ref_path, r1_path = await asyncio.gather(ref.fetch(), r1.fetch())
+    reads = [r1_path, await r2.fetch()] if r2 else [r1_path]
+    rg = {"ID": r1.sample_id, "SM": r1.sample_id, **read_group}
+    rg_string = r"@RG\t" + r"\t".join(f"{k}:{v}" for k, v in rg.items())
+    output_dir = temp_dir()
+    output_bam = output_dir / f"{r1.sample_id}_sorted_coordinate.bam"
+    bwa = shlex.join(["bwa", "mem", "-v", "1", "-t", str(THREADS), "-R", rg_string, str(ref_path), *map(str, reads)])
+    sort = shlex.join(
+        ["samtools", "sort", "-@", "2", "-m", "512M", "-T", str(output_dir / "sort"), "-o", str(output_bam), "-"]
+    )
+    await run(["bash", "-c", f"set -o pipefail; {bwa} | {sort}"], cwd=output_dir)
+    await run(["samtools", "index", "-@", 2, output_bam], cwd=output_dir)
+    alignment = await Alignment.store(
+        output_bam,
+        sample_id=r1.sample_id,
+        sorted="coordinate",
+        tool="bwa_mem",
+        reference_cid=ref.cid,
+        source_cid=r1.cid,
+    )
+    await AlignmentIndex.store(
+        output_dir / f"{output_bam.name}.bai", sample_id=r1.sample_id, companion_of=alignment.cid
+    )
+    return alignment
 
 
 @app.function
@@ -271,14 +373,24 @@ async def preprocess_crop_sample(
         r1, r2 = await fastp_trim(r1=r1, r2=r2)
 
     read_group = {"PL": "ILLUMINA", "LB": sample_id, "PU": sample_id}
-    align = bwa_mem if aligner == "bwa" else bwa_mem2_mem
-    alignment = await align(ref=ref, r1=r1, r2=r2, read_group=read_group)
-    alignment = await sort_sam(alignment=alignment, sort_order="coordinate")
-    alignment = await mark_duplicates(alignment=alignment)
+    if aligner == "bwa":
+        alignment = await bwa_mem_sorted(ref=ref, r1=r1, r2=r2, read_group=read_group)
+    else:
+        alignment = await bwa_mem2_mem.override(resources=wgs_resources)(
+            ref=ref, r1=r1, r2=r2, read_group=read_group
+        )
+        alignment = await sort_sam.override(resources=bam_resources)(
+            alignment=alignment, sort_order="coordinate"
+        )
+    alignment = await mark_duplicates.override(resources=bam_resources)(alignment=alignment)
 
     if known_sites:
-        report = await base_recalibrator(alignment=alignment, ref=ref, known_sites=known_sites)
-        alignment = await apply_bqsr(alignment=alignment, ref=ref, bqsr_report=report)
+        report = await base_recalibrator.override(resources=bam_resources)(
+            alignment=alignment, ref=ref, known_sites=known_sites
+        )
+        alignment = await apply_bqsr.override(resources=bam_resources)(
+            alignment=alignment, ref=ref, bqsr_report=report
+        )
     return alignment
 
 
@@ -304,7 +416,7 @@ async def haplotype_caller_shard(
             "-L", interval_list,
             "-O", output_gvcf,
             "-ERC", "GVCF",
-            "--native-pair-hmm-threads", 4,
+            "--native-pair-hmm-threads", 2,
         ],
         cwd=output_dir,
     )
@@ -421,6 +533,9 @@ async def gmm_training_sets(
 
     df = pd.read_csv(table, sep="\t", dtype={"CHROM": str})
     df = df[df["TYPE"] == mode]
+    # An annotation that never varies (MQ when every read maps at 60, a rank
+    # sum when the cohort has no heterozygous sites) has nothing to cluster on.
+    features = [f for f in features if df[f].nunique() > 1]
     if len(df) > subset_size:
         df = df.sample(n=subset_size, random_state=seed)
     df = df.dropna(subset=features)
@@ -570,6 +685,132 @@ def contig_shards(fai_text: str, scatter_count: int) -> list[list[str]]:
 
 
 @app.function
+@crop_wgs_env.task
+async def subset_reads_to_contig(
+    ref: Reference, r1: R1, r2: R2, contig: str, sample_id: str
+) -> tuple[R1, R2]:
+    """One sample's read pairs that BWA maps (MAPQ >= 20) to `contig`, stored under `sample_id`.
+
+    Maps against the whole reference, not the contig alone, so reads that
+    belong to other chromosomes stay out.
+    """
+    ref_path, r1_path, r2_path = await asyncio.gather(ref.fetch(), r1.fetch(), r2.fetch())
+    output_dir = temp_dir()
+    names = output_dir / "names.txt"
+    bwa = shlex.join(["bwa", "mem", "-v", "1", "-t", "7", str(ref_path), str(r1_path), str(r2_path)])
+    view = shlex.join(["samtools", "view", "-F", "4", "-q", "20", "-@", "2", "-"])
+    awk = shlex.join(["awk", "-v", f"c={contig}", "$3==c{print $1}"])
+    await run(
+        ["bash", "-c", f"set -o pipefail; {bwa} | {view} | {awk} | sort -u > {names}"],
+        cwd=output_dir,
+    )
+    keep = set(names.read_text().split())
+
+    def filter_fastq(src: Path, dst: Path) -> int:
+        import gzip
+
+        kept = 0
+        with gzip.open(src, "rt") as fin, gzip.open(dst, "wt", compresslevel=4) as fout:
+            while header := fin.readline():
+                record = [header, fin.readline(), fin.readline(), fin.readline()]
+                if header[1:].split()[0].removesuffix("/1").removesuffix("/2") in keep:
+                    fout.writelines(record)
+                    kept += 1
+        return kept
+
+    out1 = output_dir / f"{sample_id}_1.fastq.gz"
+    out2 = output_dir / f"{sample_id}_2.fastq.gz"
+    await asyncio.gather(
+        asyncio.to_thread(filter_fastq, r1_path, out1),
+        asyncio.to_thread(filter_fastq, r2_path, out2),
+    )
+    client = get_client()
+    sub_r1 = R1(sample_id=sample_id, sequencing_platform=r1.sequencing_platform)
+    sub_r1.keyvalues["contig"] = contig
+    sub_r1.keyvalues["source_sample"] = r1.sample_id
+    await client.upload(sub_r1, out1)
+    sub_r2 = R2(
+        sample_id=sample_id, mate_cid=sub_r1.cid, sequencing_platform=r2.sequencing_platform
+    )
+    sub_r2.keyvalues["contig"] = contig
+    sub_r2.keyvalues["source_sample"] = r2.sample_id
+    await client.upload(sub_r2, out2)
+    return sub_r1, sub_r2
+
+
+@app.function
+@crop_env.task
+async def subset_reference_to_contig(
+    ref: Reference, known: KnownSites, contig: str, build: str
+) -> tuple[Reference, KnownSites]:
+    """The reference's `contig` as a new build, and the known sites on it."""
+    ref_path, known_path = await asyncio.gather(ref.fetch(), known.fetch())
+    output_dir = temp_dir()
+    fasta = output_dir / f"{build}.fa"
+    with open(ref_path) as src, open(fasta, "w") as dst:
+        writing = False
+        for line in src:
+            if line.startswith(">"):
+                writing = line[1:].split()[0] == contig
+            if writing:
+                dst.write(line)
+    if fasta.stat().st_size == 0:
+        raise ValueError(f"Contig {contig!r} is not in {ref.build!r}")
+    sites = output_dir / f"{build}.{known.resource_name}.vcf.gz"
+    cmd = (
+        f"set -o pipefail; zcat {shlex.quote(str(known_path))} "
+        f"| awk -v c={shlex.quote(contig)} '/^#/ || $1==c' "
+        f"| bcftools view -Oz -o {shlex.quote(str(sites))} -"
+    )
+    await run(["bash", "-c", cmd], cwd=output_dir)
+    sub_ref = await Reference.store(fasta, build=build)
+    sub_known = await store_vcf_resource(
+        sites, build, known.resource_name, known=True, training=False, truth=False,
+        prior=float(known.prior or 2), mode="", extras={"contig": contig},
+    )
+    return sub_ref, sub_known
+
+
+@app.function
+@crop_env.task(cache="disable")
+async def subset_to_contig(
+    build: str,
+    sample_ids: list[str],
+    contig: str,
+    new_build: str,
+    known_sites_name: str = "snp_array",
+) -> Reference:
+    """Shrink a build and its samples to one contig, to run the workflow small.
+
+    Indexes the reference once, then maps every sample in its own pod, in
+    parallel. The samples come out as `<sample_id>_<contig>` on `new_build`.
+    """
+    ref = await Reference.find(build=build)
+    known = await KnownSites.find(build=build, resource_name=known_sites_name)
+    if not await AlignerIndex.find_all(companion_of=ref.cid, aligner="bwa"):
+        await bwa_index.override(
+            resources=flyte.Resources(cpu=2, memory=("6Gi", "12Gi"), disk="20Gi")
+        )(ref)
+
+    async def one(sample_id: str):
+        r1s = [r for r in await R1.find_all(sample_id=sample_id) if "trimmed_by" not in r.keyvalues]
+        r1 = next(r for r in r1s if "contig" not in r.keyvalues)
+        r2s = await R2.find_all(sample_id=sample_id)
+        r2 = next(r for r in r2s if r.mate_cid == r1.cid)
+        return await subset_reads_to_contig.override(resources=subset_resources)(
+            ref=ref, r1=r1, r2=r2, contig=contig, sample_id=f"{sample_id}_{contig}"
+        )
+
+    sub_ref, _ = (
+        await asyncio.gather(
+            subset_reference_to_contig(ref=ref, known=known, contig=contig, build=new_build),
+            *[one(sid) for sid in sample_ids],
+        )
+    )[0]
+    return sub_ref
+
+
+@app.function
 @crop_env.task(cache="disable")
 async def crop_variant_discovery(
     build: str,
@@ -638,7 +879,9 @@ async def crop_variant_discovery(
         names = [f"shard{i:03d}" for i in range(len(shards))]
         gvcfs = await asyncio.gather(
             *[
-                haplotype_caller_shard(alignment=aln, ref=ref, intervals=contigs, shard=name)
+                haplotype_caller_shard.override(resources=shard_resources)(
+                    alignment=aln, ref=ref, intervals=contigs, shard=name
+                )
                 for name, contigs in zip(names, shards)
                 for aln in alignments
             ]
@@ -757,7 +1000,18 @@ async def _():
 
 
 @app.cell
-def _(reads, references):
+def _():
+    """The test-data switch."""
+    test_toggle = mo.ui.checkbox(
+        value=False,
+        label=f"Test data: {TEST_CONTIG} only, a small cohort for a quick run",
+    )
+    test_toggle
+    return (test_toggle,)
+
+
+@app.cell
+def _(reads, references, test_toggle):
     """Section 1 — build, samples, cohort."""
     _builds = sorted({r.build for r in references})
     _samples = sorted({r.sample_id for r in reads if r.sample_id})
@@ -765,9 +1019,32 @@ def _(reads, references):
         not _builds,
         mo.md("Your graph holds no reference with a `build`. Store one as a `Reference` asset first."),
     )
-    build_picker = mo.ui.dropdown(options=_builds, value=_builds[0], label="Reference build")
-    sample_picker = mo.ui.multiselect(options=_samples, label="Samples")
-    cohort_input = mo.ui.text(value="cohort", label="Cohort ID")
+    _test_samples = [s for s in _samples if s.endswith(f"_{TEST_CONTIG}")]
+    mo.stop(
+        test_toggle.value and not (TEST_BUILD in _builds and _test_samples),
+        mo.md(
+            f"""
+            No test data in your graph: it needs build `{TEST_BUILD}` and samples
+            named `<sample_id>_{TEST_CONTIG}`. Make them from a full build with
+            `subset_to_contig`, e.g.
+
+            `python crop-gmm.py subset_to_contig '{{"build": "W03", "sample_ids": [...], "contig": "{TEST_CONTIG}", "new_build": "{TEST_BUILD}"}}'`
+            """
+        ),
+    )
+    build_picker = mo.ui.dropdown(
+        options=_builds,
+        value=TEST_BUILD if test_toggle.value else _builds[0],
+        label="Reference build",
+    )
+    sample_picker = mo.ui.multiselect(
+        options=_samples,
+        value=_test_samples if test_toggle.value else [],
+        label="Samples",
+    )
+    cohort_input = mo.ui.text(
+        value=TEST_CONTIG.lower() if test_toggle.value else "cohort", label="Cohort ID"
+    )
     mo.vstack(
         [
             mo.md("## 1. Inputs"),
@@ -779,7 +1056,7 @@ def _(reads, references):
 
 
 @app.cell
-def _(build_picker, known_sites):
+def _(build_picker, known_sites, test_toggle):
     """Section 2 — calling options."""
     # The GMM tiers and array resources earlier runs stored are KnownSites too.
     _names = sorted(
@@ -801,7 +1078,9 @@ def _(build_picker, known_sites):
     fastp_toggle = mo.ui.checkbox(value=True, label="Trim with fastp")
     bqsr_toggle = mo.ui.checkbox(value=True, label="BQSR on the known sites")
     aligner_picker = mo.ui.dropdown(options=["bwa", "bwa-mem2"], value="bwa", label="Aligner")
-    scatter_input = mo.ui.number(start=1, stop=500, value=24, label="Contig shards")
+    scatter_input = mo.ui.number(
+        start=1, stop=500, value=1 if test_toggle.value else 24, label="Contig shards"
+    )
     mo.vstack(
         [
             mo.md(
@@ -855,9 +1134,11 @@ def _():
 
 
 @app.cell
-def _(preset_picker):
+def _(preset_picker, test_toggle):
     """Section 3 — the GMM and VQSR parameters, from the preset."""
-    _p = PRESETS[preset_picker.value]
+    _p = dict(PRESETS[preset_picker.value])
+    if test_toggle.value:
+        _p["snp_ann"] = _p["indel_ann"] = TEST_ANNOTATIONS
     _snp_options = GMM_FEATURES["SNP"]
     gmm_form = mo.ui.dictionary(
         {
@@ -897,32 +1178,6 @@ def _(preset_picker):
         ]
     )
     return (gmm_form,)
-
-
-@app.cell
-def _():
-    """Section 4 — where it runs."""
-    from stargazer.notebooks.ui import dispatch, run_location
-
-    where = run_location()
-    run_button = mo.ui.run_button(label="Run crop_variant_discovery")
-    mo.vstack(
-        [
-            mo.md(
-                """
-                ## 4. Run It
-
-                **On the cluster** gives each sample, shard and step its own
-                pod. **On this machine** runs everything in the notebook's
-                process with the tools from its header; that only suits a
-                small test region.
-                """
-            ),
-            where,
-            run_button,
-        ]
-    )
-    return dispatch, run_button, where
 
 
 @app.cell
@@ -974,13 +1229,39 @@ def _(
 
 
 @app.cell
+def _():
+    """Section 4 — where it runs."""
+    from stargazer.notebooks.ui import dispatch, run_location
+
+    where = run_location()
+    run_button = mo.ui.run_button(label="Run crop_variant_discovery")
+    mo.vstack(
+        [
+            mo.md(
+                """
+                ## 4. Run It
+
+                **On the cluster** gives each sample, shard and step its own
+                pod. **On this machine** runs everything in the notebook's
+                process with the tools from its header; that only suits a
+                small test region.
+                """
+            ),
+            where,
+            run_button,
+        ]
+    )
+    return dispatch, run_button, where
+
+
+@app.cell
 async def _(dispatch, run_button, where, workflow_inputs):
     """Run the workflow where the switch says, once asked."""
     mo.stop(
         workflow_inputs["call_variants"] and not workflow_inputs["sample_ids"],
         mo.md("Pick at least one sample, or turn off calling to reuse a stored cohort VCF."),
     )
-    mo.stop(not run_button.value, mo.md("Press **Run crop_variant_discovery** to start."))
+    mo.stop(not run_button.value)
     with mo.status.spinner(title=f"Running cohort {workflow_inputs['cohort_id']}..."):
         final_vcf = await dispatch(where, crop_variant_discovery, **workflow_inputs)
     mo.md(f"Filtered VCF for **{final_vcf.sample_id}** on {final_vcf.build}: `{final_vcf.cid}`")
@@ -1061,4 +1342,27 @@ async def _(final_vcf):
 
 
 if __name__ == "__main__":
-    app.run()
+    import json
+    import sys
+
+    # `python crop-gmm.py <task> '<json inputs>'` runs one of the notebook's
+    # tasks on the cluster, for runs the notebook's controls don't cover. It goes
+    # through `dispatch`, as the notebook's run cell does, so running it again
+    # (or pressing the notebook's button with the same inputs) picks up the run.
+    if len(sys.argv) > 1:
+        import types
+
+        from stargazer.notebooks.ui import dispatch
+
+        print(
+            asyncio.run(
+                dispatch(
+                    types.SimpleNamespace(value="remote"),
+                    globals()[sys.argv[1]],
+                    **json.loads(sys.argv[2]),
+                )
+            ),
+            flush=True,
+        )
+    else:
+        app.run()
