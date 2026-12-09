@@ -338,9 +338,14 @@ def _():
                 """
                 ## 4. Configure the workflow
 
-                These two parameters feed the expensive stage. Adjusting
-                either starts one workflow covering the selected samples;
-                the resolution below is another input to the same workflow.
+                These two parameters feed the expensive stage, and the
+                resolution below is another input to the same workflow.
+                Press **Run workflow** to start one workflow covering the
+                selected samples, and again after changing a parameter, the
+                samples or where it runs.
+
+                Preprocessing needs about 6 GB of memory per sample. In a
+                hosted workspace, run it on the cluster.
                 """
             ),
             mo.hstack([max_mt_slider, n_genes_slider], justify="start"),
@@ -355,25 +360,33 @@ def _():
     resolution_slider = mo.ui.slider(
         start=0.1, stop=2.0, step=0.1, value=0.5, label="Leiden resolution"
     )
+    run_workflow = mo.ui.run_button(label="Run workflow")
     mo.vstack(
         [
             mo.md(
                 """
                 ## 5. Tune Clustering Across Samples
 
-                Move the slider to run the complete workflow with another resolution.
-                The parent workflow owns every processing step.
+                Set the resolution and press **Run workflow** to run the
+                complete workflow. The parent workflow owns every processing
+                step.
                 """
             ),
             resolution_slider,
+            run_workflow,
         ]
     )
-    return (resolution_slider,)
+    return resolution_slider, run_workflow
 
 
 @app.cell
-async def _(dispatch, raw_assets, max_mt_slider, n_genes_slider, resolution_slider, sc, where):
-    """Submit one parent workflow; all sample fan-out happens on the cluster."""
+async def _(dispatch, raw_assets, max_mt_slider, n_genes_slider, resolution_slider, run_workflow, sc, where):
+    """Submit one parent workflow; all sample fan-out happens on the cluster.
+
+    Waits for **Run workflow**: run on load, a hosted workspace would start
+    the whole pipeline in its own process before anyone chose where to run.
+    """
+    mo.stop(not run_workflow.value, mo.md("Press **Run workflow** to start."))
     with mo.status.spinner(title=f"Running clustering workflow for {len(raw_assets)} samples"):
         annotated_assets = await dispatch(
             where, clustering_pipeline, raw_assets=raw_assets,
