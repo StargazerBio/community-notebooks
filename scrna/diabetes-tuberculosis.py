@@ -150,7 +150,7 @@ with app.setup:
         },
         {
             "step": "Methods evidence",
-            "detail": "GEO processing metadata and author Figure 5 and 6.R; complete v4 paper full text was inaccessible. R scripts were inspected, independently implemented here.",
+            "detail": "The v4 paper's methods (p. 17), GEO processing metadata and the authors' Figure 5 and 6.R scripts. The scripts were inspected and independently implemented here.",
         },
         {
             "step": "Replicates",
@@ -670,8 +670,8 @@ def _():
     markers. Counts use the mouse mm10-2020-A Flex probe annotation; no FASTQ or
     reference download is needed. GEO released these inputs on 31 October 2026.
 
-    Methods here follow GEO and the authors' [public analysis scripts](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq).
-    Complete v4 full text was inaccessible during authoring. This independently
+    Methods here follow the v4 paper's methods, GEO and the authors' [public analysis scripts](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq).
+    This independently
     written notebook is MIT licensed; paper and source data retain their own terms.
 
     **Interpretation:** the libraries pool mice. Hashtag labels below are diagnostics,
@@ -885,10 +885,9 @@ def _(coverage, expression, fractions, markers, mo):
 def _(expression, mo, study_manifest):
     """Set this analysis beside what the paper reports.
 
-    The paper's full text could not be retrieved, so its numbers come from the
-    v4 title and abstract (qualitative directions only), the GEO series record
-    (design) and the authors' public scripts (QC limits and clustering
-    parameters). No figure or table value is quoted. Each direction below is the
+    The paper's values come from the bioRxiv v4 text (page numbers are the
+    preprint's own), the GEO series record (design) and the authors' public
+    scripts (clustering parameters). Each direction below is the
     descriptive difference in this notebook's two pooled libraries (TB minus
     diabetes-TB, fraction of T-cell candidate cells detecting the genes), with
     no test behind it.
@@ -924,26 +923,26 @@ def _(expression, mo, study_manifest):
         [
             _row(
                 "Fewer Th1 cells",
-                "v4 abstract",
+                "v4 abstract (p. 2); Fig. 5E (p. 8)",
                 "Th1-associated",
                 higher_in_dmtb=False,
             ),
             _row(
                 "Reduced type-II interferon",
-                "v4 title and abstract",
+                "v4 abstract (p. 2); Fig. 6D-E (p. 10)",
                 "Th1-associated",
                 gene="Ifng",
                 higher_in_dmtb=False,
             ),
             _row(
                 "Elevated Th17 responses",
-                "v4 title",
+                "v4 title; Fig. 5E (p. 8)",
                 "Th17-associated",
                 higher_in_dmtb=True,
             ),
             _row(
                 "Increased IL-16 signaling",
-                "v4 abstract",
+                "v4 abstract (p. 2); Fig. 6D (p. 10)",
                 "IL16 expression",
                 higher_in_dmtb=True,
             ),
@@ -963,7 +962,9 @@ def _(expression, mo, study_manifest):
                 not a reproduction of it. The paper's Th1 and Th17 populations
                 come from its own annotation and integration, which this
                 notebook does not repeat; Il16 expression is not CellChat
-                signaling.
+                signaling. The paper's IFN-II reduction is CellChat signalling
+                strength (Fig. 6D-E, p. 10), not Ifng detection; the paper
+                states no Il17a result.
 
                 **Design.** The GEO series record describes four conditions with
                 four hashtag-pooled biological replicates each (measured, GEO).
@@ -971,19 +972,29 @@ def _(expression, mo, study_manifest):
                 diabetes-TB), with the hashtag channels audited but not resolved
                 into mice.
 
+                **Cells.** After QC the paper reports 5,747 (TB) and 5,888
+                (DM-TB) cells in its integrated TB and DM-TB dataset (Fig. 5A,
+                p. 8; order as the text names the groups). These are not
+                compared with this run: this notebook uses two unintegrated
+                libraries, caps each at its per-library cell limit and reports
+                its own post-QC and selected counts in the QC table.
+
                 **Settings.** The author scripts filter cells at
                 {_limits["genes_gt"]} < genes < {_limits["genes_lt"]},
                 {_limits["counts_gt"]} < counts < {_limits["counts_lt"]} and
-                mitochondrial fraction < {_limits["mt_pct_lt"]}%, then use 2,000 variable genes,
-                30 PCs and clustering resolution 0.75 (measured, script text).
+                mitochondrial fraction < {_limits["mt_pct_lt"]}%, as the paper's
+                methods state (p. 17), then use 2,000 variable genes, 30 PCs
+                and clustering resolution 0.75 (measured, script text; the
+                paper's methods do not give these three).
                 This notebook applies the same limits and values; it differs in
                 normalization, integration and doublet handling (deviations table
                 above).
 
-                **Not comparable.** Cell and cluster counts, M1 macrophage
-                fractions, TNF-response and pathway results are reported in
-                paper figures this notebook could not read, and it runs no
-                annotation, CellChat, SCENIC or GSEA, so none is compared.
+                **Not compared.** The paper's 15 annotated cell types (p. 8),
+                M1 macrophage fractions, TNF-response and pathway results
+                come from annotation, CellChat, SCENIC and GSEA, which this
+                notebook does not run; its clusters are unannotated Leiden
+                clusters.
                 """
             ),
             mo.ui.table(_comparison, selection=None),
