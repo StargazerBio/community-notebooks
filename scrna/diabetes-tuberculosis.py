@@ -949,6 +949,14 @@ def _(expression, mo, study_manifest):
         ]
     )
     _limits = study_manifest["numeric_qc"]
+    # Fig. 5A, p. 8: post-QC cells, in the order the text names the groups.
+    _paper_cells = {"TB": 5747, "Diabetes-TB": 5888}
+    _run_cells = {r["condition"]: r["post_numeric_qc"] for r in study_manifest["qc"]}
+    _cells_reading = (
+        "the same counts, cell for cell"
+        if _run_cells == _paper_cells
+        else "not the same counts"
+    )
     mo.vstack(
         [
             mo.md(
@@ -972,12 +980,13 @@ def _(expression, mo, study_manifest):
                 diabetes-TB), with the hashtag channels audited but not resolved
                 into mice.
 
-                **Cells.** After QC the paper reports 5,747 (TB) and 5,888
-                (DM-TB) cells in its integrated TB and DM-TB dataset (Fig. 5A,
-                p. 8; order as the text names the groups). These are not
-                compared with this run: this notebook uses two unintegrated
-                libraries, caps each at its per-library cell limit and reports
-                its own post-QC and selected counts in the QC table.
+                **Cells.** After QC the paper reports 5,747 TB and 5,888
+                DM-TB cells (Fig. 5A, p. 8). This run's QC, with the same
+                limits, kept {_run_cells.get("TB", 0):,} and
+                {_run_cells.get("Diabetes-TB", 0):,}: {_cells_reading}. Counts
+                that match say the QC agrees; they don't say the same cells
+                were kept. The selected counts in the QC table are after the
+                per-library cap.
 
                 **Settings.** The author scripts filter cells at
                 {_limits["genes_gt"]} < genes < {_limits["genes_lt"]},
