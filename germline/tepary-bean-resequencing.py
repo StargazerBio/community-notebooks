@@ -259,12 +259,24 @@ def select_runs(
 def snp_filters(preset: str) -> list[tuple[str, str]]:
     """GATK hard-filter expressions for SNPs, as (filter name, failure expression).
 
-    `source` follows the authors' published code (signed rank-sum cutoffs and
-    SOR > 3). `supplied-summary` follows the study summary supplied with the
-    task, which omits SOR and gives positive rank-sum cutoffs; the two
-    disagree, so both are offered rather than one being silently corrected.
+    `paper` is the expression printed in the paper's methods (PDF p. 5):
+    `QD < 2.0 || FS > 60.0 || MQ < 40.0 || MQRankSum < 12.5 || ReadPosRankSum < 8.0`,
+    with no SOR term and positive rank-sum cutoffs. `authors-code` is the
+    expression in the authors' published code (SOR > 3 and signed cutoffs
+    -12.5 and -8). The two disagree, so both are offered rather than one
+    being silently corrected. Read as printed, the positive rank-sum cutoffs
+    fail most sites that carry those annotations (they centre near zero),
+    which may be lost minus signs, but the paper does not say so.
     """
-    if preset == "source":
+    if preset == "paper":
+        return [
+            ("lowQD", "QD < 2.0"),
+            ("highFS", "FS > 60.0"),
+            ("lowMQ", "MQ < 40.0"),
+            ("lowMQRankSum", "MQRankSum < 12.5"),
+            ("lowReadPosRankSum", "ReadPosRankSum < 8.0"),
+        ]
+    if preset == "authors-code":
         return [
             ("lowQD", "QD < 2.0"),
             ("highFS", "FS > 60.0"),
@@ -272,14 +284,6 @@ def snp_filters(preset: str) -> list[tuple[str, str]]:
             ("highSOR", "SOR > 3.0"),
             ("lowMQRankSum", "MQRankSum < -12.5"),
             ("lowReadPosRankSum", "ReadPosRankSum < -8.0"),
-        ]
-    if preset == "supplied-summary":
-        return [
-            ("lowQD", "QD < 2.0"),
-            ("highFS", "FS > 60.0"),
-            ("lowMQ", "MQ < 40.0"),
-            ("lowMQRankSum", "MQRankSum < 12.5"),
-            ("lowReadPosRankSum", "ReadPosRankSum < 8.0"),
         ]
     raise ValueError("Unknown hard-filter preset.")
 
@@ -912,7 +916,7 @@ async def tepary_resequencing(
     mode: str,
     interval: str,
     cohort_id: str,
-    preset: str = "source",
+    preset: str = "paper",
     population_filters: bool = False,
 ) -> Variants:
     """The resequencing workflow: reference, per-sample calling, then the cohort callset.
@@ -2212,8 +2216,8 @@ def _():
     ([preprint, CC-BY 4.0](https://doi.org/10.64898/2026.11.24.768977)). The
     study sequenced 363 accessions and reports 6.9 million SNPs; this notebook
     reruns the calling pipeline on a subset, so it cannot reproduce that count
-    or the drought GWAS. The last cell compares what it measures with the
-    paper's reported values.
+    or the drought GWAS. The comparison cell after the callset sets what it
+    measures beside the paper's reported values.
 
     **How the notebook is organized**
 
@@ -2234,26 +2238,50 @@ def _():
        the paper. Re-running the run cell attaches to the run already started
        for the same inputs instead of starting another.
 
-    **Methods correction.** The [authors' code](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/blob/10d04d88f0ef5249d7d356127ba2dca558defcce/README.md)
-    uses GVCFs, CombineGVCFs and GenotypeGVCFs, with SNP filters including
-    **SOR > 3, MQRankSum < -12.5, ReadPosRankSum < -8**. The study summary
-    supplied for this task omits SOR and gives positive rank-sum thresholds;
-    both are offered below. The methods here come from the authors' code
-    and the abstract.
+    **Methods sources.** The paper's Materials and methods (PDF pp. 5 and 11-14)
+    and the [authors' code](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/blob/10d04d88f0ef5249d7d356127ba2dca558defcce/README.md).
+    The paper gives the reads-to-SNPs steps as fastp, BWA-MEM 0.7.17, a
+    sambamba filter, GATK 4.2.5.0 HaplotypeCaller (`--max-alternate-alleles 6`,
+    ploidy 2) and the hard filter `QD < 2.0 || FS > 60.0 || MQ < 40.0 ||
+    MQRankSum < 12.5 || ReadPosRankSum < 8.0`. The authors' code uses GVCFs,
+    CombineGVCFs and GenotypeGVCFs, and its SNP filter adds **SOR > 3** and
+    writes the rank-sum cutoffs as **-12.5** and **-8**. The paper and its code
+    therefore disagree on the filter, and the paper's own INDEL expression
+    (`ReadPosRankSum < 20.0`) differs from the code's (`< -20.0`) in the same
+    way. This notebook offers both; the default is the paper's expression as
+    printed. Because rank-sum annotations centre near zero, positive cutoffs
+    would fail most sites that carry them, so the printed signs may be a
+    typesetting loss; the paper does not say, and neither reading is corrected
+    here.
 
     **Pipeline:** fastp, BWA-MEM 0.7.19, coordinate sort, sambamba duplicate
     removal, GATK 4.2.5.0 diploid HaplotypeCaller, joint genotyping,
     hard-filtered SNPs. **BQSR and VQSR are absent** because no tepary truth
     resources exist.
 
-    **Deviations from the paper:** BWA 0.7.19 replaces 0.7.17 (its Bioconda
-    build conflicts with Python 3.14); fastp runs at its defaults, not the
-    batch-specific trimming the authors used; sambamba removes duplicates where
-    the authors document Picard marking; filters are separate tags, not one
-    compound expression. The GWAS section (below) continues from a callset and
-    phenotypes you supply; raw-image segmentation and VEP consequence
-    prediction are outside this notebook. The study's Dryad deposit is not
-    required for the resequencing half.
+    **Deviations from the paper:**
+
+    - BWA 0.7.19 replaces 0.7.17 (its Bioconda build conflicts with Python 3.14).
+    - fastp runs at its defaults; the paper passes `--cut_tail_mean_quality 15
+      --n_base_limit 5 --average_qual 10`.
+    - Duplicates are removed with `sambamba markdup -r`. The paper (p. 5)
+      describes sambamba as cleaning duplicated pairs and low-quality
+      mappings with the filter `mapping_quality >= 1 and not (unmapped or
+      secondary_alignment) and not ([XA] != null or [SA] != null)`; this
+      notebook applies no mapping-quality or unique-mapping filter. The
+      printed filter text is garbled in the PDF (an `XA` tag is missing), and
+      the printed sambamba version, v1.28.1, matches no sambamba release I
+      know of; the notebook pins 1.0.1.
+    - Filters are separate tags, not one compound expression; INDELs are not
+      filtered.
+    - The reference is the LegumeInfo copy of the Frijol Bayo assembly. The
+      paper names the reference G40001 (p. 5), and LegumeInfo's README lists
+      the Frijol Bayo seed source as G40001-Seq (PI 692269).
+
+    The GWAS section (below) continues from a callset and phenotypes you
+    supply; raw-image segmentation and VEP consequence prediction are outside
+    this notebook. The study's Dryad deposit is not required for the
+    resequencing half.
     """),
             mo.md(
                 "## Choose the panel\nLoad metadata first; reference and FASTQ downloads start only when you run."
@@ -2308,10 +2336,10 @@ def _(ena_rows):
     cohort_input = mo.ui.text(value="tepary-smoke", label="Unique cohort ID")
     filter_picker = mo.ui.dropdown(
         options={
-            "Authors' code: signed cutoffs + SOR": "source",
-            "Supplied summary: positive cutoffs, no SOR": "supplied-summary",
+            "Paper as printed: positive rank-sum cutoffs, no SOR": "paper",
+            "Authors' code: signed rank-sum cutoffs + SOR": "authors-code",
         },
-        value="Authors' code: signed cutoffs + SOR",
+        value="Paper as printed: positive rank-sum cutoffs, no SOR",
         label="Hard filters",
     )
     population = mo.ui.checkbox(
@@ -2335,8 +2363,8 @@ def _(ena_rows):
                 "wild, eight cultivated and eight breeding runs from your curated CSV, "
                 "in sorted order within each class, one run per BioSample (weedy accessions "
                 "are manual-only; multi-run samples need lane merging first). "
-                "**Hard filters** choose between the authors' code and the supplied summary "
-                "(see the correction above). **Population filters** add the upstream "
+                "**Hard filters** choose between the expression printed in the paper and the "
+                "one in the authors' code (see the methods note above). **Population filters** add the upstream "
                 "MAF and call-rate cut. **Run** is where tasks execute: *On the cluster* "
                 "submits a Flyte run; *On this machine* runs every task in this "
                 "notebook's own process, which needs the header's tools installed and "
@@ -2470,6 +2498,9 @@ async def _(result):
 async def _(ena_rows, result):
     _vcf_path = Path(await result.fetch())
     _provenance = json.loads((_vcf_path.parent / "provenance.json").read_text())
+    _qc = list(
+        csv.DictReader((_vcf_path.parent / "per-sample-qc.tsv").open(), delimiter="\t")
+    )
     _summary = _provenance["summary"]
     _genome_mb = _provenance["reference_bases"] / 1e6
     _region = re.fullmatch(r"[^:]+:([0-9]+)-([0-9]+)", _provenance["interval"])
@@ -2481,48 +2512,118 @@ async def _(ena_rows, result):
         else None
     )
     _density = _summary["sites"] / _region_mb if _region_mb else None
+    _depths = [float(r["mean_depth_full_reference"]) for r in _qc]
+    _mapped = [
+        int(r["post_dedup_mapped_reads"]) / int(r["post_dedup_reads"]) for r in _qc
+    ]
+    _used = _provenance["filters"]
+    _paper_filters = [list(f) for f in snp_filters("paper")]
+    _filter_reading = (
+        "Same expression as the paper's, as printed (p. 5)."
+        if _provenance["filter_preset"] == "paper"
+        else "The authors' code, not the paper's printed expression: it adds SOR > 3 "
+        "and uses negative rank-sum cutoffs. The paper and its code disagree."
+    )
     mo.vstack(
         [
             mo.md(
                 "## Comparison with the paper\n"
-                "The paper's values are from its abstract (bioRxiv v1, 2026-11-26); no figure or table is cited. "
-                "Each row says whether this run can be set beside it."
+                "Paper values are from the bioRxiv v1 preprint (2026-11-26), cited by PDF "
+                "page and figure or table. Its per-accession tables (S2, S3) are "
+                "supplementary and are not in the preprint file, so the paper gives no "
+                "mapping rate, Ts/Tv or per-accession SNP count in its text. Each row "
+                "says whether this run can be set beside the paper."
             ),
             mo.ui.table(
                 [
                     {
                         "quantity": "Accessions sequenced",
-                        "paper": "363 (abstract)",
-                        "this notebook": f"ENA lists {len(ena_rows)} paired WGS runs; "
+                        "paper": "363: 350 diversity-panel accessions plus 13 from "
+                        "previously published sequence data (p. 15); reads in "
+                        "BioProject PRJNA1119990 (p. 14)",
+                        "this notebook": f"ENA lists {len(ena_rows)} paired WGS runs from "
+                        f"{len({r['sample_accession'] for r in ena_rows})} BioSamples; "
                         f"this run used {len(_provenance['runs'])}",
-                        "reading": "The ENA panel is smaller than the paper's 363 accessions; "
-                        "nothing in the metadata explains the gap. The run uses a subset by design.",
+                        "reading": "Agrees with the 350 panel accessions (inferred: the "
+                        "BioSample count equals 363 minus the 13 previously published "
+                        "accessions, which are not in this BioProject). Runs exceed "
+                        "BioSamples because a BioSample can have several runs. This run "
+                        "uses a subset by design.",
+                    },
+                    {
+                        "quantity": "Mean sequencing depth per accession",
+                        "paper": "6.59 to 12.69x across accessions (p. 15, Table S2)",
+                        "this notebook": "mean depth over the reference (samtools coverage "
+                        "on the duplicate-removed BAM): "
+                        + ", ".join(f"{d:.1f}x" for d in _depths),
+                        "reading": "Comparable as a quantity; the paper does not say whether "
+                        "its depth is taken before or after duplicate and mapping-quality "
+                        "filtering, and this run applies no mapping-quality filter. One "
+                        "accession cannot say whether the panel's range is reproduced.",
+                    },
+                    {
+                        "quantity": "Mapped fraction of reads",
+                        "paper": "per accession in Table S2 (p. 5, p. 15); no value in the text",
+                        "this notebook": ", ".join(f"{m:.1%}" for m in _mapped)
+                        + " of post-duplicate reads",
+                        "reading": "No paper value to compare.",
                     },
                     {
                         "quantity": "Biallelic SNPs",
-                        "paper": "6.9 million across 363 accessions (abstract), "
-                        f"about {6.9e6 / _genome_mb:,.0f} per Mb of this assembly",
+                        "paper": "6,912,813 called biallelic SNPs across 363 accessions "
+                        "(p. 15, Table S3; p. 41), 6,140,834 after MAF > 0.05 and call "
+                        f"rate > 0.8 (p. 12); about {6912813 / _genome_mb:,.0f} per Mb of "
+                        "this assembly",
                         "this notebook": f"{_summary['sites']:,} PASS SNPs in "
                         f"{_provenance['interval']} from {len(_provenance['runs'])} "
                         "accession(s)"
                         + (f", {_density:,.0f} per Mb" if _density else ""),
                         "reading": "Not comparable. One accession called against one reference "
                         "carries only its own differences from it, while the paper's count is "
-                        "the union over 363 accessions; a 1 Mb interval is also not a genome-wide mean.",
+                        "the union over 363 accessions; a 1 Mb interval is also not a "
+                        "genome-wide mean. The filter set used also changes the count.",
                     },
                     {
                         "quantity": "Ts/Tv of the callset",
-                        "paper": "not stated in the abstract",
+                        "paper": "not reported in the text",
                         "this notebook": f"{_summary['ts_tv']}",
                         "reading": "No paper value to compare; reported as a diagnostic.",
                     },
                     {
-                        "quantity": "GWAS: 104 measurements, 113 significant SNPs at 46 positions, "
-                        "three drought and six control loci, chromosome 8 locus",
-                        "paper": "reported (abstract)",
+                        "quantity": "SNP hard filters",
+                        "paper": "QD < 2.0 || FS > 60.0 || MQ < 40.0 || MQRankSum < 12.5 "
+                        "|| ReadPosRankSum < 8.0 (p. 5)",
+                        "this notebook": " || ".join(expr for _, expr in _used),
+                        "reading": _filter_reading
+                        + (
+                            " Matches the paper's printed filters."
+                            if [list(f) for f in _used] == _paper_filters
+                            else ""
+                        ),
+                    },
+                    {
+                        "quantity": "Tool versions",
+                        "paper": "fastp (no version), BWA-MEM v0.7.17-r1188, sambamba "
+                        "'v1.28.1', GATK 4.2.5.0 (p. 5); plink v1.90b4 (p. 5), GEMMA v0.98 "
+                        "(p. 12)",
+                        "this notebook": "GATK 4.2.5.0, BWA 0.7.19, sambamba 1.0.1, "
+                        "fastp 0.23.4, plink 1.90b6.21, GEMMA 0.98.5 (script header)",
+                        "reading": "GATK agrees. BWA differs (see the deviations above). The "
+                        "printed sambamba version matches no release I know of, so the "
+                        "notebook's pin is not a match to it. The other tools differ only "
+                        "in patch level or are unversioned in the paper.",
+                    },
+                    {
+                        "quantity": "GWAS: 104 rank-normalized measurements, 113 significant "
+                        "SNPs at 46 positions, nine loci (three drought-only, six "
+                        "control-only; the strongest is a 3.5 Mb block at Chr8:39.89-43.39 Mb)",
+                        "paper": "pp. 2, 23, 27 and 28; Bonferroni threshold -log10 P = 8.07 "
+                        "(p. 14); 216 to 252 accessions per trait (p. 23)",
                         "this notebook": "not run",
-                        "reading": "Needs the study's phenotype tables, which are unpublished; "
-                        "the GWAS section below runs only on files you supply.",
+                        "reading": "Needs the study's phenotype tables, which are not "
+                        "available here; the GWAS section below runs only on files you "
+                        "supply. Its defaults and where they differ from the paper's "
+                        "methods are listed at the start of that section.",
                     },
                 ],
                 selection=None,
@@ -2573,10 +2674,22 @@ def _():
     lead LD → optional GFF3 gene intersections. Control/drought measurements stay
     separate; no growth-reduction ratio replaces them.
 
-    The full paper's exact rank formula, association covariates, multiple-testing
-    policy and locus definition remain unverified. The explicit defaults below
-    are analysis choices, not claims of exact numerical reproduction. EMMAX on
-    the same individuals checks the method; it is not an independent cohort.
+    Against the paper's GWAS methods (PDF pp. 11-14): the defaults match it on
+    the MAF cutoff (0.05), a centred relatedness matrix, the absence of
+    fixed-effect covariates (the paper names none; the default here is zero
+    principal components), a Bonferroni threshold over the SNPs analysed in each trait
+    (alpha 0.05; the paper's is -log10 P = 8.07 for 5.85 to 5.89 million SNPs),
+    a 250 kb distance for merging leads, and an EMMAX replication. They differ
+    on two points. The paper reports the likelihood-ratio test and keeps Wald
+    values only as a diagnostic, while this notebook runs GEMMA with `-lmm 4`
+    and takes its Wald P values. The paper keeps SNPs with call rate above 0.8,
+    while the default here is a missing fraction of at most 0.3. The paper does
+    not give the rank-inverse-normal offset, so 0.5 is an assumption; the paper
+    sets its LD-based locus intervals from structure-corrected r² (0.6 core,
+    0.3 outer bound, five principal components, a search of 3-6 Mb), which this
+    section approximates with the radius and threshold below. These are
+    analysis choices, not claims of exact numerical reproduction. EMMAX on the
+    same individuals checks the method; it is not an independent cohort.
 
     Tool interfaces follow the [GEMMA manual](https://github.com/genetics-statistics/GEMMA/blob/master/doc/manual.pdf),
     [EMMAX guide](https://genome.sph.umich.edu/wiki/EMMAX) and
@@ -2904,7 +3017,7 @@ def _():
     [LegumeInfo](https://data.legumeinfo.org/Phaseolus/acutifolius/genomes/Frijol_Bayo.gnm1.QH8L/)
     (a public, open-licence copy of the JGI Phytozome assembly; cite Moghaddam et al.
     2021, *Nat. Commun.* [10.1038/s41467-021-22858-x](https://doi.org/10.1038/s41467-021-22858-x)).
-    Authors' code used as the methods source:
+    Methods source: the paper's Materials and methods, and the authors' code:
     [Tepary-Genomic-Studies](https://github.com/Leon-Yu0320/Tepary-Genomic-Studies/tree/{SOURCE_COMMIT})
     at commit `{SOURCE_COMMIT[:7]}`, and the
     [phenotyping pipeline](https://github.com/aparnahorti/BTI_Tepary_Bean_Phenotyping_Pipeline)
@@ -2914,7 +3027,8 @@ def _():
     **This is an independent reanalysis, not endorsed by the authors.** It runs
     the calling pipeline on a subset (by default one ENA run on `Chr08:1-1000000`),
     without BQSR or VQSR, with the deviations listed at the top (BWA 0.7.19,
-    fastp defaults, sambamba duplicate removal, separate filter tags). Its
+    fastp defaults, sambamba duplicate removal without a mapping-quality filter,
+    separate filter tags, and the reference copy). Its
     numbers are not the paper's; see the comparison above.
 
     **Versions this notebook runs with.** Stargazer SDK
