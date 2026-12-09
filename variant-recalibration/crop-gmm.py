@@ -685,6 +685,21 @@ def contig_shards(fai_text: str, scatter_count: int) -> list[list[str]]:
 
 
 @app.function
+def filter_fastq(src: Path, dst: Path, keep: set[str]) -> int:
+    """Copy the records of gzipped FASTQ `src` whose read names are in `keep` to `dst`; returns how many."""
+    import gzip
+
+    kept = 0
+    with gzip.open(src, "rt") as fin, gzip.open(dst, "wt", compresslevel=4) as fout:
+        while header := fin.readline():
+            record = [header, fin.readline(), fin.readline(), fin.readline()]
+            if header[1:].split()[0].removesuffix("/1").removesuffix("/2") in keep:
+                fout.writelines(record)
+                kept += 1
+    return kept
+
+
+@app.function
 @crop_wgs_env.task
 async def subset_reads_to_contig(
     ref: Reference, r1: R1, r2: R2, contig: str, sample_id: str
@@ -706,23 +721,11 @@ async def subset_reads_to_contig(
     )
     keep = set(names.read_text().split())
 
-    def filter_fastq(src: Path, dst: Path) -> int:
-        import gzip
-
-        kept = 0
-        with gzip.open(src, "rt") as fin, gzip.open(dst, "wt", compresslevel=4) as fout:
-            while header := fin.readline():
-                record = [header, fin.readline(), fin.readline(), fin.readline()]
-                if header[1:].split()[0].removesuffix("/1").removesuffix("/2") in keep:
-                    fout.writelines(record)
-                    kept += 1
-        return kept
-
     out1 = output_dir / f"{sample_id}_1.fastq.gz"
     out2 = output_dir / f"{sample_id}_2.fastq.gz"
     await asyncio.gather(
-        asyncio.to_thread(filter_fastq, r1_path, out1),
-        asyncio.to_thread(filter_fastq, r2_path, out2),
+        asyncio.to_thread(filter_fastq, r1_path, out1, keep),
+        asyncio.to_thread(filter_fastq, r2_path, out2, keep),
     )
     client = get_client()
     sub_r1 = R1(sample_id=sample_id, sequencing_platform=r1.sequencing_platform)
@@ -792,19 +795,28 @@ async def subset_to_contig(
             resources=flyte.Resources(cpu=2, memory=("6Gi", "12Gi"), disk="20Gi")
         )(ref)
 
-    async def one(sample_id: str):
-        r1s = [r for r in await R1.find_all(sample_id=sample_id) if "trimmed_by" not in r.keyvalues]
-        r1 = next(r for r in r1s if "contig" not in r.keyvalues)
-        r2s = await R2.find_all(sample_id=sample_id)
-        r2 = next(r for r in r2s if r.mate_cid == r1.cid)
-        return await subset_reads_to_contig.override(resources=subset_resources)(
-            ref=ref, r1=r1, r2=r2, contig=contig, sample_id=f"{sample_id}_{contig}"
+    r1_found = await asyncio.gather(*[R1.find_all(sample_id=sid) for sid in sample_ids])
+    r2_found = await asyncio.gather(*[R2.find_all(sample_id=sid) for sid in sample_ids])
+    pairs = []
+    for sid, r1s, r2s in zip(sample_ids, r1_found, r2_found):
+        r1 = next(
+            (r for r in r1s if "trimmed_by" not in r.keyvalues and "contig" not in r.keyvalues),
+            None,
         )
+        r2 = next((r for r in r2s if r1 and r.mate_cid == r1.cid), None)
+        if r2 is None:
+            raise ValueError(f"No untrimmed R1/R2 pair stored for sample {sid!r}")
+        pairs.append((sid, r1, r2))
 
     sub_ref, _ = (
         await asyncio.gather(
             subset_reference_to_contig(ref=ref, known=known, contig=contig, build=new_build),
-            *[one(sid) for sid in sample_ids],
+            *[
+                subset_reads_to_contig.override(resources=subset_resources)(
+                    ref=ref, r1=r1, r2=r2, contig=contig, sample_id=f"{sid}_{contig}"
+                )
+                for sid, r1, r2 in pairs
+            ],
         )
     )[0]
     return sub_ref
