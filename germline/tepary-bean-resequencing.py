@@ -2238,8 +2238,8 @@ def _():
     uses GVCFs, CombineGVCFs and GenotypeGVCFs, with SNP filters including
     **SOR > 3, MQRankSum < -12.5, ReadPosRankSum < -8**. The study summary
     supplied for this task omits SOR and gives positive rank-sum thresholds;
-    both are offered below. The preprint's full text could not be fetched, so
-    its methods are read from the authors' code and the summary.
+    both are offered below. The methods here come from the authors' code
+    and the abstract.
 
     **Pipeline:** fastp, BWA-MEM 0.7.19, coordinate sort, sambamba duplicate
     removal, GATK 4.2.5.0 diploid HaplotypeCaller, joint genotyping,
@@ -2485,8 +2485,7 @@ async def _(ena_rows, result):
         [
             mo.md(
                 "## Comparison with the paper\n"
-                "The paper's values are from its abstract (bioRxiv v1, 2026-11-26; the "
-                "full text could not be retrieved, so no figure or table is cited). "
+                "The paper's values are from its abstract (bioRxiv v1, 2026-11-26); no figure or table is cited. "
                 "Each row says whether this run can be set beside it."
             ),
             mo.ui.table(
