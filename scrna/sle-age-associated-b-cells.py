@@ -166,11 +166,11 @@ with app.setup:
         },
         {
             "step": "QC",
-            "detail": "Paper bounds: >200 and <5,000 genes, <10,000 UMIs, <12% mt, <0.0001% Hb. SDK min_cells=3 and Scrublet replace DoubletFinder; no homotypic-rate adjustment. Hb is interpreted literally as percentage.",
+            "detail": "Paper bounds (Methods 2.2.2, p. 6): 200 < genes < 5,000, UMIs < 10,000, mt < 12%, haemoglobin < 0.0001. The paper gives no unit for the haemoglobin bound, while mt is a percentage; it is applied here as a percentage (HBA/HBB/HBD/HBE/HBG/HBQ/HBZ counts over total), which is effectively zero haemoglobin counts, and would be 0.01% if the bound is a fraction. The paper's CreateSeuratObject filters (min 3 cells per gene, 200 genes per cell) correspond to the SDK min_cells=3 and min_genes=200. Scrublet replaces DoubletFinder; the paper's DoubletFinder settings (expected rate 10% with homotypic adjustment, PCs 1-45, pN = 0.30, pK = 0.01) are not reproduced, and the paper both describes a find.pK optimisation and fixes pK at 0.01 without saying which was used.",
         },
         {
             "step": "Preprocessing",
-            "detail": "SDK normalize_total uses the median library size, not Seurat's 10,000 target; 4,000 Scanpy dispersion HVGs differ from Seurat VST. No mitochondrial/ribosomal/Ig regression or cell-cycle scoring.",
+            "detail": "SDK normalize_total uses the median library size; the paper names Seurat's NormalizeData without stating its scale factor (Seurat's default is 10,000). The paper's top 4,000 VST variable features (Methods 2.2.2, p. 6) become 4,000 Scanpy dispersion HVGs, chosen batch-aware here. The paper regresses mitochondrial, ribosomal and immunoglobulin transcript percentages in ScaleData and scores cell cycle with CellCycleScoring; neither is done here. The paper states Seurat v3 (Methods 2.2.1, p. 5).",
         },
         {
             "step": "Integration",
@@ -178,7 +178,7 @@ with app.setup:
         },
         {
             "step": "Clustering",
-            "detail": "45 PCs and Leiden resolution 1.2 globally; resolution 0.5 for ABC candidates. Paper uses Louvain 1.2 globally and does not specify a reproducible ABC subclustering resolution. No forced three-way partition.",
+            "detail": "45 PCs and Leiden resolution 1.2 globally; resolution 0.5 for ABC candidates. The paper uses Louvain at resolution 1.2 on 45 PCs globally (Methods 2.2.2, p. 6), chosen from a 0.2-2.0 sweep, and its Methods do not describe how the ABC cluster was subclustered or at what resolution. No forced three-way partition.",
         },
         {
             "step": "ABC selection",
@@ -190,7 +190,7 @@ with app.setup:
         },
         {
             "step": "Source corrections",
-            "detail": "Paper methods cite GSE163121; availability text instead lists GSE156751 (an array). Supplied Zenodo 18625985/18635596 describe unrelated BCG data and are not used. Figure 1 contains ABC subsets; Figure 2 contains hdWGCNA modules, not a replicated subset-proportion reference.",
+            "detail": "The paper's Methods 2.1 (p. 5) cite GSE163121 and GSE242615, while its Data Availability statement (p. 46) lists GSE156751 and GSE242615 for the human data; this notebook uses GSE163121 and GSE242615. The statement's Zenodo DOI is left as a placeholder, so no deposited objects are used. The paper does not map SLE1-SLE4 or HC1-HC2 to accessions; this notebook's donor-to-library mapping is its own. Figure 1 shows the ABC subsets; Figure 2 shows hdWGCNA modules, not a subset-proportion reference.",
         },
     ]
 
@@ -977,8 +977,11 @@ def _(abc_ad, global_ad):
                 f"## Descriptive donor composition\n\nThis run finds **{abc_ad.obs['leiden'].nunique()}** ABC-candidate "
                 "Leiden groups. The paper reports three phenotypic patterns in Figure 1C–D; "
                 "equal counts do not establish matching identities. Figure 2 is hdWGCNA, "
-                "which is outside this run. Author per-cell labels and numerical subset "
-                "proportions are unavailable here, so no quantitative paper agreement is claimed. "
+                "which is outside this run. The paper states subsets 0 and 1 are present "
+                "only in SLE and subset 2 in both HC and SLE (Fig. 1B, pp. 10-11 and 14), "
+                "and gives no per-subset cell counts or proportions, so the "
+                "condition columns below are read against that statement only "
+                "qualitatively. "
                 "Zeros indicate no selected cells; undefined within-ABC fractions remain blank. "
                 "Groups dominated by one donor may reflect donor or technical effects; "
                 "they do not establish a shared state across patients. "
@@ -995,11 +998,12 @@ def _(abc_ad, global_ad):
 def _(abc_ad, global_ad, panel_table):
     """Set this run's key numbers beside what the paper reports, and say where they agree.
 
-    The paper's values below are the ones its abstract and methods state;
-    per-subset cell counts, proportions and cluster sizes are not compared
-    here and no numeric agreement is claimed for them. Counts of groups
-    are compared as counts only: equal numbers do not make the groups the
-    same populations.
+    The paper's values are cited to the PDF page of bioRxiv v1 and to the
+    figure or section that states them. The paper's text and legends give no
+    per-subset cell counts, proportions or cluster sizes, so none is compared
+    numerically; where a figure is read for a qualitative pattern the row
+    says so. Counts of groups are compared as counts only: equal numbers do
+    not make the groups the same populations.
     """
     _audit = pd.DataFrame(json.loads(global_ad.uns["audit_json"]))
     _lead = {}
@@ -1018,11 +1022,43 @@ def _(abc_ad, global_ad, panel_table):
         )
     _n_abc = abc_ad.obs["leiden"].nunique()
     _distinct = len({v[0] for v in _lead.values() if v}) == len(SUBTYPE_GENES)
+    _n_hc = sum(m["condition"] == "HC" for m in SAMPLES.values())
+    _n_sle = sum(m["condition"] == "SLE" for m in SAMPLES.values())
     comparison = pd.DataFrame(
         [
             {
+                "quantity": "Donors",
+                "paper": "Two healthy controls (HC1, HC2) and four SLE (SLE1-SLE4) (Methods 2.2.2, p. 5; Fig. 1 legend, p. 29)",
+                "this run": f"{_n_hc} HC and {_n_sle} SLE libraries",
+                "reading": "Agree. The paper does not say which accession holds which donor; the mapping here is this notebook's own.",
+            },
+            {
+                "quantity": "Datasets",
+                "paper": "GSE163121 and GSE242615 (Methods 2.1, p. 5); GSE156751 and GSE242615 (Data Availability, p. 46)",
+                "this run": "GSE163121 (five libraries) and GSE242615 (one library)",
+                "reading": "The paper's two statements disagree on the first series; GSE163121 is used (see Deviations).",
+            },
+            {
+                "quantity": "Populations in the global map",
+                "paper": "Eight annotated populations: B cells, plasma cells, ABCs, early B cells, T cells, NKT cells, CD8 T cells, Mo/Mphi (Results 3.1, p. 10; Fig. 1A, p. 48)",
+                "this run": f"{global_ad.obs['leiden'].nunique()} Leiden groups, not annotated into those populations",
+                "reading": "Not comparable: the paper's eight are annotated populations built from its resolution-1.2 clusters, and it does not state the cluster count.",
+            },
+            {
+                "quantity": "Global clustering",
+                "paper": "Louvain, resolution 1.2, 45 PCs, chosen from a 0.2-2.0 sweep (Methods 2.2.2, p. 6)",
+                "this run": f"Leiden, resolution 1.2, 45 PCs: {global_ad.obs['leiden'].nunique()} groups",
+                "reading": "Algorithm and integration differ (see Deviations); cluster numbers are not expected to match.",
+            },
+            {
+                "quantity": "Per-donor QC",
+                "paper": "200 < genes < 5,000, UMIs < 10,000, mt < 12%, haemoglobin < 0.0001 with no unit stated (Methods 2.2.2, p. 6)",
+                "this run": f"{int(_audit['after_paper_numeric_qc'].sum()):,} of {int(_audit['input_cells'].sum()):,} input cells pass; {int(_audit['selected_cells'].sum()):,} kept after the cap",
+                "reading": "Bounds applied as written, with the haemoglobin unit assumed to be a percentage. The paper's text reports no retained cell counts (its QC workflow is Supplementary Fig. S1, legend p. 33), so retention is not compared.",
+            },
+            {
                 "quantity": "ABC subsets from reclustering",
-                "paper": "3: CD68, NKG7, AREG (abstract; Fig. 1C-D)",
+                "paper": "Three: CD68+, NKG7+ and AREG+ (Abstract, p. 2; Results 3.1, p. 11; Fig. 1B and 1D, p. 48). Labelled 0 = NKG7+, 1 = CD68+, 2 = AREG+ (Fig. 4 legend, pp. 29-30)",
                 "this run": f"{_n_abc} Leiden groups at resolution 0.5",
                 "reading": (
                     "Same count, identities unestablished."
@@ -1031,39 +1067,39 @@ def _(abc_ad, global_ad, panel_table):
                 ),
             },
             {
-                "quantity": "Global clustering",
-                "paper": "Louvain, resolution 1.2 (Methods)",
-                "this run": f"Leiden, resolution 1.2: {global_ad.obs['leiden'].nunique()} groups",
-                "reading": "Algorithm differs (see Deviations); cluster numbers are not expected to match.",
-            },
-            {
-                "quantity": "Per-donor QC",
-                "paper": ">200 and <5,000 genes, <10,000 UMIs, <12% mt, <0.0001% Hb (Methods)",
-                "this run": f"{int(_audit['after_paper_numeric_qc'].sum()):,} of {int(_audit['input_cells'].sum()):,} input cells pass; {int(_audit['selected_cells'].sum()):,} kept after the cap",
-                "reading": "Bounds applied as written; the paper's retained counts are not available.",
+                "quantity": "Subset presence by condition",
+                "paper": "Subsets 0 and 1 only in SLE; subset 2 in HC and SLE (Results 3.1, pp. 10-11; 3.4, p. 14; Fig. 1B, p. 48)",
+                "this run": "Per-condition cells of each group in the donor composition tables above",
+                "reading": "Compare qualitatively with those tables. The paper's p. 11 text calls the subpopulations present only in SLE two (0 and 1) while Fig. 1B shows three, with subset 2 in both conditions.",
             },
             {
                 "quantity": "Marker per subset",
-                "paper": "One of CD68, NKG7, AREG marks each subset (abstract)",
+                "paper": "NKG7, CD68 and AREG are co-expressed in the ABC cluster and vary across its three subclusters; NKG7 is present in subsets 0 and 2 (Results 3.1, pp. 11-12; Fig. 1C-D, p. 48)",
                 "this run": "; ".join(
                     f"{g}: cluster {v[0]} ({v[1]:.0%} of cells, median {v[2]:.0%})"
                     for g, v in _lead.items()
                     if v
                 ),
                 "reading": (
-                    "Each marker is led by a different group."
+                    "Each marker is led by a different group, a sharper separation than the paper's description of co-expression with varying levels."
                     if _distinct
-                    else "The markers are not led by three distinct groups."
+                    else "The markers are not led by three distinct groups, consistent with the paper's description of co-expression with varying levels."
                 ),
             },
             {
-                "quantity": "Cells per subset, subset proportions",
-                "paper": "Not compared",
+                "quantity": "NKG7 and CD68 outside the ABC cluster",
+                "paper": "Read from the Fig. 1C UMAP (p. 48), no values given: NKG7 is highest in the T/NKT cluster and CD68 in the Mo/Mphi cluster",
+                "this run": "Counter-lineage panels beside the three markers in the pass-2 results",
+                "reading": "Qualitatively the same caution: both markers are strongest in non-B lineages, so contamination has to be excluded before reading them as ABC subset markers.",
+            },
+            {
+                "quantity": "Cells per subset, ABC total, subset proportions",
+                "paper": "Not stated in the text or legends. The Fig. 4D axis carries (306), (859) and (273) under clusters 0, 1 and 2, which the legend does not define (p. 51)",
                 "this run": f"{len(abc_ad):,} ABC-candidate cells in total",
                 "reading": "No numeric comparison made.",
             },
             {
-                "quantity": "hdWGCNA modules, metabolic programmes, mouse experiments (Fig. 2 onward)",
+                "quantity": "hdWGCNA modules, metabolic programmes, trajectory, cell-cell communication, mouse and flow-cytometry experiments (Results 3.2 onward)",
                 "paper": "Reported",
                 "this run": "Not run",
                 "reading": "Outside this notebook.",
@@ -1073,8 +1109,8 @@ def _(abc_ad, global_ad, panel_table):
     mo.vstack(
         [
             mo.md(
-                "## Comparison with the paper\n\nPaper values are cited to where the "
-                "paper states them; this run's are computed from the stored results above. "
+                "## Comparison with the paper\n\nPaper values are cited to the page of bioRxiv v1 "
+                "and the section or figure that states them; this run's are computed from the stored results above. "
                 "The subset (six donors, capped cells) and the deviations below limit "
                 "what any difference means."
             ),
@@ -1192,7 +1228,7 @@ def _(analysis_archive):
     ## Attribution
 
     **Paper reanalysed.** Stylianakis E., Bissinger C., Weinmann-Menke J.,
-    Hoevelmeyer N. *Single cell mapping reveals phenotypic, immunometabolic and
+    Hövelmeyer N. *Single cell mapping reveals phenotypic, immunometabolic and
     functional heterogeneity among age-associated B cells in systemic lupus
     erythematosus and aging.* bioRxiv, v1, posted 26 November 2026.
     [doi:10.64898/2026.11.23.767014](https://doi.org/10.64898/2026.11.23.767014).
@@ -1204,7 +1240,8 @@ def _(analysis_archive):
     (GSM4972213-GSM4972217) and
     [GSE242615](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE242615)
     (GSM7766340), public in NCBI GEO and used under their original terms.
-    Input sizes and checksums are in the exported manifest.
+    The paper credits GSE163121 to Bhamidipati et al., 2021 and GSE242615 to
+    Dai et al., 2024. Input sizes and checksums are in the exported manifest.
 
     **Code.** No code from the authors was used; the analysis is
     reimplemented from the methods text.
