@@ -538,10 +538,10 @@ def _(result):
     _ax.set(
         xlabel="Chr08 position (bp)",
         ylabel="SNPs per 50 kb",
-        title=RUN_ID,
         xlim=(0, 1e6),
     )
-    _fig.tight_layout()
+    _png = io.BytesIO()
+    _fig.savefig(_png, format="png", dpi=150, bbox_inches="tight")
     mo.vstack(
         [
             mo.md(
@@ -553,7 +553,7 @@ def _(result):
                 "typical of real SNPs and a much lower one points to false calls. "
                 "These are diagnostics, not an accuracy estimate."
             ),
-            _fig,
+            mo.image(_png.getvalue()),
             mo.md("## Comparison with the paper"),
             mo.ui.table(
                 [
