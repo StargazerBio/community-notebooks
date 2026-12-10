@@ -377,30 +377,37 @@ def _():
 
 @app.cell
 def _():
-    where = run_location()
+    # A headless render of a finished run: marimo export html ... -- --run-name <run>
+    attach_run = mo.cli_args().get("run-name")
+    where = (
+        mo.ui.radio(options={"On the cluster": "remote"}, value="On the cluster")
+        if attach_run
+        else run_location()
+    )
     run_button = mo.ui.run_button(label="Download and filter the five libraries")
     # Explicit opt-in for a reproducible headless run: marimo export html ... -- --run
-    headless_run = mo.cli_args().get("run") in ("", True)
+    headless_run = bool(attach_run) or mo.cli_args().get("run") in ("", True)
     mo.vstack([where, run_button])
-    return headless_run, run_button, where
+    return attach_run, headless_run, run_button, where
 
 
 @app.cell
-async def _(headless_run, run_button, where):
+async def _(attach_run, headless_run, run_button, where):
     """Submit the analysis and wait for its five filtered libraries.
 
     `analyze_callus` is the one Flyte task this notebook submits; it calls the
     library tasks itself. `dispatch()` keys the run on the task and this
     notebook's code, so re-running this cell on the cluster attaches to the
     run in flight or finished, and recovers a failed one, instead of
-    submitting another.
+    submitting another. With `--run-name`, it attaches to that finished run
+    and renders its stored results.
     """
     mo.stop(
         not (run_button.value or headless_run),
         mo.md("Press **Download and filter** to start the analysis."),
     )
     with mo.status.spinner(title="Resolving and filtering the libraries"):
-        result_assets = await dispatch(where, analyze_callus)
+        result_assets = await dispatch(where, analyze_callus, run_name=attach_run)
     return (result_assets,)
 
 
@@ -495,8 +502,7 @@ def _(comparison_table):
     _axis.set_ylabel("cells after QC")
     _axis.legend(frameon=False)
     _figure.tight_layout()
-    plt.close(_figure)
-    _figure
+    mo.mpl.interactive(_figure)
 
 
 @app.cell
