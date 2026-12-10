@@ -500,22 +500,18 @@ def _():
     # Are three ABC marker patterns recovered in public SLE B cells?
 
     A bounded reanalysis of [Stylianakis et al., bioRxiv v1 (26 November 2026)](https://doi.org/10.64898/2026.11.23.767014).
-    The paper's central human claim is three age-associated B-cell (ABC)
-    subsets marked by CD68, NKG7 and AREG (Abstract, p. 2; Fig. 1B-D, p. 48).
-    This notebook reports what the public data give against that claim: it maps
-    six donors' B cells, selects ABC candidates **without** CD68/NKG7/AREG,
-    reclusters them without forcing three groups, and shows which group leads
-    each marker and which donors make that group up.
+    It maps six donors' B cells, selects age-associated B-cell (ABC) candidates
+    **without** CD68/NKG7/AREG, reclusters them without forcing three groups,
+    and shows which group leads each marker and which donors make it up.
 
     **Default:** six human donors (two HC, four SLE) from
     [GSE163121](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE163121)
     and [GSE242615](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE242615),
-    at most **2,000 QC-passing cells per donor** (about 120 MB downloaded). Each
-    library is looked up in your asset store first and fetched from GEO only
-    when missing. These are B-cell-enriched samples, and the cell cap does not
-    preserve donor proportions. Outside this notebook: the paper's mouse and
-    flow-cytometry experiments, hdWGCNA, metabolic, trajectory and
-    cell-communication analyses.
+    at most **2,000 QC-passing cells per donor** (about 120 MB downloaded),
+    each library fetched from GEO only when your asset store lacks it. The
+    cap does not preserve donor proportions. Outside this notebook: the
+    paper's mouse and flow-cytometry experiments, hdWGCNA, metabolic,
+    trajectory and cell-communication analyses.
     """)
 
 
@@ -531,9 +527,6 @@ def _():
     run_button = mo.ui.run_button(label="Run the six-donor analysis")
     mo.vstack(
         [
-            mo.ui.table(
-                [{"accession": k, **v} for k, v in SAMPLES.items()], selection=None
-            ),
             where,
             run_button,
         ]
@@ -546,12 +539,10 @@ async def _(attach_run, run_button, where):
     """Submit the whole analysis and wait for the reclustered ABC candidates.
 
     `analyze_abc` is the one Flyte task this notebook submits; it calls the
-    others itself: libraries from the asset store (fetching only what is
-    missing), per-donor QC and cap, the B-cell map, ABC selection and
-    reclustering. `dispatch` is the call that submits it: on the cluster it
-    labels the run with a key of the task and this file's code, so
-    re-running this cell attaches to the run in flight or done, and recovers a
-    failed one. With `--run-name` it attaches to that finished run instead.
+    others itself. `dispatch` submits it: on the cluster it keys the run on
+    the task and this file's code, so re-running this cell attaches to the
+    run in flight or done, and recovers a failed one. With `--run-name` it
+    attaches to that finished run instead.
     """
     mo.stop(
         not (run_button.value or attach_run),
@@ -576,83 +567,36 @@ def _(abc_ad):
     Each row is one marker. `leading group` is the reclustered ABC-candidate
     Leiden group in which the largest share of cells express it; `donor
     makeup` is that group's cells by donor. A group that is nearly one donor may
-    reflect that donor, not a shared state. The UMAP panels show the groups,
-    the donors and the three markers on the same cells.
+    reflect that donor, not a shared state. The paper's values are cited to the
+    PDF page of bioRxiv v1; its text and legends give no cell or cluster counts
+    for the human data, so only the claim is compared.
     """
-    import io
-
-    import matplotlib.pyplot as plt
-
     leaders = marker_leaders(abc_ad)
+    _audit = pd.DataFrame(json.loads(abc_ad.uns["audit_json"]))
+    _selection = pd.DataFrame(json.loads(abc_ad.uns["selection_json"]))
     _sizes = abc_ad.obs.groupby("leiden", observed=True).size()
-    _fig, _axes = plt.subplots(2, 3, figsize=(18, 9), gridspec_kw={"wspace": 0.6})
-    for _ax, _color in zip(_axes.ravel(), ["leiden", "donor", *SUBTYPE_GENES]):
-        sc.pl.umap(
-            abc_ad, color=_color, ax=_ax, show=False, title=f"ABC candidates: {_color}"
-        )
-    _axes.ravel()[-1].axis("off")
-    _png = io.BytesIO()
-    _fig.savefig(_png, format="png", dpi=100, bbox_inches="tight")
-    plt.close(_fig)
     mo.vstack(
         [
             mo.md(
-                f"## Marker leaders\n\n**{len(abc_ad):,}** ABC-candidate cells fall into "
-                f"**{len(_sizes)}** Leiden groups at resolution 0.5 "
-                f"({', '.join(f'{k}: {v:,}' for k, v in _sizes.items())} cells)."
+                f"""
+                ## Marker leaders against the paper
+
+                **The paper:** three ABC subsets marked by CD68, NKG7 and AREG
+                (Abstract, p. 2; Fig. 1B-D, p. 48), co-expressed in the ABC cluster at
+                varying levels (Results 3.1, pp. 11-12).
+
+                **This run:** {int(_audit["input_cells"].sum()):,} input cells,
+                {int(_audit["after_paper_numeric_qc"].sum()):,} pass QC,
+                {int(_audit["selected_cells"].sum()):,} kept after the cap.
+                {len(abc_ad):,} ABC candidates (from
+                {int(_selection["abc_candidate"].sum())} of {len(_selection)} global
+                clusters, selected without CD68/NKG7/AREG) fall into
+                **{len(_sizes)}** Leiden groups at resolution 0.5
+                ({", ".join(f"{k}: {v:,}" for k, v in _sizes.items())} cells); the notebook
+                does not force three.
+                """
             ),
             mo.ui.table(leaders, selection=None),
-            mo.image(_png.getvalue()),
-        ]
-    )
-    return (leaders,)
-
-
-@app.cell
-def _(abc_ad, leaders):
-    """Set this run beside the paper's claim and say where they agree.
-
-    The paper's values are cited to the PDF page of bioRxiv v1. Its text and
-    legends give no cell or cluster counts for the human data, so none is
-    compared numerically; equal numbers of groups would not make them the
-    same populations.
-    """
-    _audit = pd.DataFrame(json.loads(abc_ad.uns["audit_json"]))
-    _selection = pd.DataFrame(json.loads(abc_ad.uns["selection_json"]))
-    _n_groups = abc_ad.obs["leiden"].nunique()
-    comparison = pd.DataFrame(
-        [
-            {
-                "quantity": "ABC subsets",
-                "paper": "Three: NKG7+ (0), CD68+ (1), AREG+ (2) (Abstract, p. 2; Fig. 1B and 1D, p. 48)",
-                "this run": f"{_n_groups} Leiden groups at resolution 0.5",
-                "reading": "Same count, identities unestablished."
-                if _n_groups == 3
-                else "Different count; the notebook does not force three.",
-            },
-            {
-                "quantity": "Marker per subset",
-                "paper": "NKG7, CD68 and AREG co-expressed in the ABC cluster, varying across its subclusters (Results 3.1, pp. 11-12; Fig. 1C-D, p. 48)",
-                "this run": "; ".join(
-                    f"{m}: group {g}"
-                    for m, g in zip(leaders["marker"], leaders["leading group"])
-                ),
-                "reading": "Each marker is led by a different group."
-                if leaders["leading group"].nunique() == len(SUBTYPE_GENES)
-                else "The markers are not led by three distinct groups.",
-            },
-            {
-                "quantity": "Cells",
-                "paper": "No human cell counts stated (QC workflow: Supplementary Fig. S1, p. 33)",
-                "this run": f"{int(_audit['input_cells'].sum()):,} input; {int(_audit['after_paper_numeric_qc'].sum()):,} pass QC; {int(_audit['selected_cells'].sum()):,} kept after the cap; {len(abc_ad):,} ABC candidates in {int(_selection['abc_candidate'].sum())} of {len(_selection)} global clusters",
-                "reading": "Not compared.",
-            },
-        ]
-    )
-    mo.vstack(
-        [
-            mo.md("## Comparison with the paper"),
-            mo.ui.table(comparison, selection=None),
             mo.md("""
             **Fidelity.** The paper's Methods 2.1 (p. 5) cite GSE163121 for the
             human data, while its Data Availability statement (p. 46) lists
@@ -667,7 +611,6 @@ def _(abc_ad, leaders):
             """),
         ]
     )
-    return (comparison,)
 
 
 @app.cell
@@ -694,13 +637,9 @@ def _():
 
     **What this is.** An independent reanalysis, not endorsed by the authors,
     reimplemented from the methods text with none of their code: six donors, at
-    most {DEFAULT_CELL_CAP:,} retained cells per donor, Harmony, Scrublet, Leiden
-    and an exploratory ABC gate in place of the paper's choices.
-
-    **Software.** {", ".join(f"{k} {v}" for k, v in _versions.items())}. Tasks
-    run on images built from this file's header, with the Stargazer package
-    from the same release as the notebook pod. Notebook code follows the
-    repository license.
+    most {DEFAULT_CELL_CAP:,} retained cells each. **Software:**
+    {", ".join(f"{k} {v}" for k, v in _versions.items())}; tasks run on images
+    built from this file's header. Notebook code follows the repository license.
     """)
     return
 
