@@ -356,13 +356,15 @@ async def call_tepary_sample(ref: Reference, interval: str) -> Variants:
 
 @app.function
 def summarize_snps(path: Path) -> dict:
-    """Count the PASS biallelic SNPs in a VCF and their transitions and transversions."""
+    """Count a VCF's SNPs, their Ts/Tv, and how many fall in each 50 kb bin of the interval."""
     transitions, transversions = 0, 0
+    per_50kb = [0] * 20
     with gzip.open(path, "rt") as source:
         for line in source:
             if line.startswith("#"):
                 continue
             fields = line.split("\t")
+            per_50kb[(int(fields[1]) - 1) // 50_000] += 1
             if fields[3].upper() + fields[4].upper() in {"AG", "GA", "CT", "TC"}:
                 transitions += 1
             else:
@@ -370,20 +372,21 @@ def summarize_snps(path: Path) -> dict:
     return {
         "sites": transitions + transversions,
         "ts_tv": round(transitions / transversions, 2),
+        "snps_per_50kb": per_50kb,
     }
 
 
 @app.function
 @cohort_env.task(cache="auto")
-async def finish_tepary_cohort(ref: Reference, gvcf: Variants) -> Variants:
-    """Joint-genotype the GVCF, hard-filter SNPs, and store the callset with its summary.
+async def finish_tepary_cohort(ref: Reference, gvcf: Variants) -> dict:
+    """Joint-genotype the GVCF, hard-filter SNPs, and summarize the callset.
 
     CombineGVCFs then GenotypeGVCFs (the authors' route) make the joint VCF;
     SelectVariants keeps biallelic SNPs; VariantFiltration tags each failure
     under the authors' filter (`SNP_FILTERS`); `bcftools view -f PASS` keeps
-    the passing sites. No VQSR is run. It stores the final PASS VCF with a
-    `summary.json` companion (site count, Ts/Tv, the sample's QC, the filter
-    and the input CIDs) and returns the VCF. Its output is fixed by its
+    the passing sites. No VQSR is run. It stores the final PASS VCF and returns
+    a summary (site count, Ts/Tv, SNPs per 50 kb, the sample's QC, the filter
+    and the CIDs of the inputs and the VCF). Its output is fixed by its
     inputs, so Flyte's cache is on. It runs in `cohort_env`: genotyping needs
     a 16 GB GATK heap.
     """
@@ -415,7 +418,7 @@ async def finish_tepary_cohort(ref: Reference, gvcf: Variants) -> Variants:
     )
     await run(["bcftools", "index", "-t", final])
     result = await store_variants(final, ref, "tepary_hard_filter", [gvcf.cid])
-    summary = summarize_snps(final) | {
+    return summarize_snps(final) | {
         "run_accession": RUN_ID,
         "interval": INTERVAL,
         "filters": SNP_FILTERS,
@@ -424,17 +427,11 @@ async def finish_tepary_cohort(ref: Reference, gvcf: Variants) -> Variants:
         "final_vcf_cid": result.cid,
         "sample_qc": json.loads((gvcf_path.parent / "sample-qc.json").read_text()),
     }
-    (output / "summary.json").write_text(json.dumps(summary, indent=2))
-    await Asset.store(
-        output / "summary.json",
-        keyvalues={"asset": "tepary_summary", "companion_of": result.cid},
-    )
-    return result
 
 
 @app.function
 @pipeline_env.task(cache="disable")
-async def tepary_resequencing() -> Variants:
+async def tepary_resequencing() -> dict:
     """The workflow: reference, then the accession's GVCF, then the filtered callset.
 
     This is the one task a notebook cell submits; it is a plain async task
@@ -453,8 +450,14 @@ async def tepary_resequencing() -> Variants:
 
 @app.cell
 def _():
+    # A headless render of a finished run: marimo export html ... -- --run-name <run>
+    attach_run = mo.cli_args().get("run-name")
     launch = mo.ui.run_button(label="Run resequencing")
-    where = run_location()
+    where = (
+        mo.ui.radio(options={"On the cluster": "remote"}, value="On the cluster")
+        if attach_run
+        else run_location()
+    )
     mo.vstack(
         [
             mo.md(f"""
@@ -507,35 +510,31 @@ def _():
             launch,
         ]
     )
-    return launch, where
+    return attach_run, launch, where
 
 
 @app.cell
-async def _(launch, where):
-    mo.stop(not launch.value, mo.md("Press **Run resequencing**."))
+async def _(attach_run, launch, where):
+    mo.stop(not (launch.value or attach_run), mo.md("Press **Run resequencing**."))
     # `dispatch` submits the run (or, on this machine, runs it), keyed on the
     # task, this file's code and its inputs: re-running the cell attaches to it
     # or recovers it instead of submitting another.
     with mo.status.spinner(title="Resequencing the accession..."):
-        result = await dispatch(where, tepary_resequencing)
-    mo.md(f"Run finished: final PASS-SNP VCF `{result.cid}`.")
+        result = await dispatch(where, tepary_resequencing, run_name=attach_run)
     return (result,)
 
 
 @app.cell
-async def _(result):
+def _(result):
     import matplotlib.pyplot as plt
 
-    _vcf = Path(await result.fetch())
-    _summary = json.loads((_vcf.parent / "summary.json").read_text())
+    _summary = result
     _qc = _summary["sample_qc"]
-    with gzip.open(_vcf, "rt") as _source:
-        _positions = [
-            int(line.split("\t")[1]) for line in _source if not line.startswith("#")
-        ]
     _mapped = _qc["post_dedup_mapped_reads"] / _qc["post_dedup_reads"]
     _fig, _ax = plt.subplots(figsize=(8, 2.5))
-    _ax.hist(_positions, bins=range(0, 1_000_001, 50_000), color="#3b6ea5")
+    _ax.bar(
+        range(0, 1_000_000, 50_000), _summary["snps_per_50kb"], 50_000, align="edge"
+    )
     _ax.set(
         xlabel="Chr08 position (bp)",
         ylabel="SNPs per 50 kb",
@@ -549,7 +548,7 @@ async def _(result):
                 f"## Result\n**{_summary['sites']:,} PASS biallelic SNPs** in "
                 f"`{_summary['interval']}`, Ts/Tv **{_summary['ts_tv']}**, with "
                 f"**{_mapped:.1%}** of post-duplicate reads mapped. Final VCF CID "
-                f"`{result.cid}`; reads came from the {_qc['reads_source']}. The plot "
+                f"`{_summary['final_vcf_cid']}`; reads came from the {_qc['reads_source']}. The plot "
                 "shows where the SNPs fall along the interval; a Ts/Tv near 2 is "
                 "typical of real SNPs and a much lower one points to false calls. "
                 "These are diagnostics, not an accuracy estimate."
