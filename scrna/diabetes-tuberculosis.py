@@ -351,20 +351,17 @@ def _():
 @app.cell
 def _():
     # A headless render of a finished run: marimo export html ... -- --run-name <run>
-    attach_run = mo.cli_args().get("run-name")
-    where = (
-        mo.ui.radio(options={"On the cluster": "remote"}, value="On the cluster")
-        if attach_run
-        else run_location()
-    )
+    where = run_location()
     run_button = mo.ui.run_button(label="Download and filter the two libraries")
-    headless_run = bool(attach_run) or mo.cli_args().get("run") in ("", True)
+    headless_run = mo.cli_args().get("run") in ("", True) or bool(
+        mo.cli_args().get("run-name")
+    )
     mo.vstack([where, run_button])
-    return attach_run, headless_run, run_button, where
+    return headless_run, run_button, where
 
 
 @app.cell
-async def _(attach_run, headless_run, run_button, where):
+async def _(headless_run, run_button, where):
     """Submit the analysis and wait for its two filtered libraries.
 
     `analyze_tb` is the one Flyte task this notebook submits; it calls the
@@ -379,7 +376,7 @@ async def _(attach_run, headless_run, run_button, where):
         mo.md("Press **Download and filter** to start the analysis."),
     )
     with mo.status.spinner(title="Resolving and filtering the libraries"):
-        result_assets = await dispatch(where, analyze_tb, run_name=attach_run)
+        result_assets = await dispatch(where, analyze_tb)
     return (result_assets,)
 
 
