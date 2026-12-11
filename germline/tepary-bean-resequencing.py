@@ -451,13 +451,9 @@ async def tepary_resequencing() -> dict:
 @app.cell
 def _():
     # A headless render of a finished run: marimo export html ... -- --run-name <run>
-    attach_run = mo.cli_args().get("run-name")
     launch = mo.ui.run_button(label="Run resequencing")
-    where = (
-        mo.ui.radio(options={"On the cluster": "remote"}, value="On the cluster")
-        if attach_run
-        else run_location()
-    )
+    headless_run = bool(mo.cli_args().get("run-name"))
+    where = run_location()
     mo.vstack(
         [
             mo.md(f"""
@@ -510,17 +506,17 @@ def _():
             launch,
         ]
     )
-    return attach_run, launch, where
+    return headless_run, launch, where
 
 
 @app.cell
-async def _(attach_run, launch, where):
-    mo.stop(not (launch.value or attach_run), mo.md("Press **Run resequencing**."))
+async def _(headless_run, launch, where):
+    mo.stop(not (launch.value or headless_run), mo.md("Press **Run resequencing**."))
     # `dispatch` submits the run (or, on this machine, runs it), keyed on the
     # task, this file's code and its inputs: re-running the cell attaches to it
     # or recovers it instead of submitting another.
     with mo.status.spinner(title="Resequencing the accession..."):
-        result = await dispatch(where, tepary_resequencing, run_name=attach_run)
+        result = await dispatch(where, tepary_resequencing)
     return (result,)
 
 
