@@ -3,7 +3,7 @@
 # dependencies = [
 #   "flyte",
 #   "marimo",
-#   "stargazer-bio",
+#   "stargazer-bio>=2026.12.10",
 #   "matplotlib==3.11.2",
 # ]
 #
