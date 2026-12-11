@@ -3,7 +3,7 @@
 # dependencies = [
 #   "anndata==0.13.4", "flyte", "harmonypy==2.1.0", "igraph==1.0.0", "marimo",
 #   "matplotlib==3.11.2", "numpy==2.5.5", "pandas==3.1.1", "scanpy==1.13.0",
-#   "scikit-image==0.26.0", "scipy==1.18.1", "stargazer-bio",
+#   "scikit-image==0.26.0", "scipy==1.18.1", "stargazer-bio>=2026.12.10",
 # ]
 #
 # [tool.pixi.dependencies]
