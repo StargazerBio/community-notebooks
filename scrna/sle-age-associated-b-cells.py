@@ -518,24 +518,20 @@ def _():
 @app.cell
 def _():
     # A headless render of a finished run: marimo export html ... -- --run-name <run>
-    attach_run = mo.cli_args().get("run-name")
-    where = (
-        mo.ui.radio(options={"On the cluster": "remote"}, value="On the cluster")
-        if attach_run
-        else run_location()
-    )
+    where = run_location()
     run_button = mo.ui.run_button(label="Run the six-donor analysis")
+    headless_run = bool(mo.cli_args().get("run-name"))
     mo.vstack(
         [
             where,
             run_button,
         ]
     )
-    return attach_run, run_button, where
+    return headless_run, run_button, where
 
 
 @app.cell
-async def _(attach_run, run_button, where):
+async def _(headless_run, run_button, where):
     """Submit the whole analysis and wait for the reclustered ABC candidates.
 
     `analyze_abc` is the one Flyte task this notebook submits; it calls the
@@ -545,17 +541,13 @@ async def _(attach_run, run_button, where):
     attaches to that finished run instead.
     """
     mo.stop(
-        not (run_button.value or attach_run),
+        not (run_button.value or headless_run),
         mo.md(
             "Press **Run the six-donor analysis** to download and analyse the subset."
         ),
     )
     with mo.status.spinner(title="Mapping six donors and reclustering ABC candidates"):
-        abc_asset = await dispatch(
-            where,
-            analyze_abc,
-            run_name=attach_run,
-        )
+        abc_asset = await dispatch(where, analyze_abc)
     abc_ad = sc.read_h5ad(await abc_asset.fetch())
     return abc_ad, abc_asset
 
