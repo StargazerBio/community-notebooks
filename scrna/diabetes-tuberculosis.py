@@ -50,14 +50,16 @@ with app.setup:
     )
 
     # Every pod imports this notebook from the image built from the header
-    # above. Memory is the measured peak resident set of a library's tasks
-    # (see the PR) with headroom; CPU counts are not measured. The run task
-    # only waits on other pods, so it stays small.
+    # above. Memory is the peak resident set measured on the tenant (library
+    # 739 MiB, QC 669 MiB) with headroom. CPU was measured locally on the
+    # larger library: the GEO download averages 0.1 core, parsing and storing
+    # 1.2, QC 1.0, so one CPU serves. The run task only waits on other pods,
+    # so it stays small.
     tb_image = notebook_image(__file__, "stargazer-diabetes-tb")
     tb_library_env = flyte.TaskEnvironment(
         name="diabetes-tb-library",
         image=tb_image,
-        resources=flyte.Resources(cpu=2, memory="2Gi"),
+        resources=flyte.Resources(cpu=1, memory="2Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
@@ -207,7 +209,7 @@ async def prepare_tb_library(accession: str) -> AnnData:
     `read_library` and stored with their URLs and checksums in `uns`. Cache
     is disabled because the output depends on what the store holds, not only
     on the accession. Runs on `tb_library_env` (the Matrix Market file is
-    decompressed and parsed in memory; see the PR for the peak).
+    decompressed and parsed in memory; peak 739 MiB).
     """
     if accession not in LIBRARIES:
         raise ValueError(f"Not a TB or diabetes-TB library of GSE280089: {accession}")
@@ -343,8 +345,6 @@ def _():
     counts. Normalization, clustering, the T-cell subtypes and the Th1/Th17
     comparison, the healthy and diabetes-only groups, and every later
     analysis of the paper are outside this notebook.
-
-    The notebook code is MIT licensed; the paper and the data keep their own terms.
     """)
 
 
@@ -457,16 +457,27 @@ def _(result_assets):
         terms; each of the six files is pinned by size and SHA256 in this
         notebook and recorded, with its URL, in the stored raw assets.
 
-        **Authors' code.** [ChaudharyShweta/DM-TB-scRNA-seq](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq)
-        has no license file; its scripts were read for the QC limits and the
-        replicate rule, and not copied.
+        **Reference.** The authors' Cell Ranger v7.2 counts, against the 10x
+        Genomics mouse transcriptome probe set v1.0.1 (mm10-2020-A), as the
+        [GEO sample records](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM8587221)
+        describe it. Nothing is realigned here.
+
+        **Authors' code.** [ChaudharyShweta/DM-TB-scRNA-seq](https://github.com/ChaudharyShweta/DM-TB-scRNA-seq/tree/d0b3d73f5418084614098151fc47b0b2d37b4945)
+        at commit `d0b3d73` has no license file; its scripts were read for the
+        QC limits and the replicate rule, and not copied.
 
         **This notebook** is an independent reanalysis, not endorsed by the
         authors. Subset: the two pooled libraries, all cells, the paper's QC
         only; no doublet step, which neither the paper nor the script describes.
         Filtered assets: {_outputs}.
 
-        **Versions.** {_versions}. Image: `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+        **Tools.** [Stargazer](https://github.com/StargazerBio/stargazer),
+        [Flyte](https://flyte.org) and [anndata](https://anndata.readthedocs.io).
+        Versions: {_versions}.
+        Image: `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+
+        **License.** This notebook's code is MIT licensed; the paper, the
+        authors' code and the data keep their own terms.
         """
     )
 
