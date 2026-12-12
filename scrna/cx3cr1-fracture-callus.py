@@ -48,14 +48,16 @@ with app.setup:
     main_description = "Cells per library after the paper's QC, five 14 dpf calluses."
 
     # Every pod imports this notebook from the image built from the header
-    # above. Memory is the measured peak resident set of a library's tasks
-    # (see the PR) with headroom; CPU counts are not measured. The run task
-    # only waits on other pods, so it stays small.
+    # above. Memory is the peak resident set measured on the tenant (library
+    # 1.8 to 2.6 GiB, QC 1.0 to 1.4 GiB) with headroom. CPU was measured
+    # locally on the largest library: the GEO download averages 0.1 core,
+    # parsing and storing 1.1, QC 0.9, so one CPU serves. The run task only
+    # waits on other pods, so it stays small.
     callus_image = notebook_image(__file__, "stargazer-cx3cr1-callus")
     callus_library_env = flyte.TaskEnvironment(
         name="cx3cr1-callus-library",
         image=callus_image,
-        resources=flyte.Resources(cpu=2, memory="4Gi"),
+        resources=flyte.Resources(cpu=1, memory="4Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
@@ -201,7 +203,7 @@ async def prepare_callus_library(accession: str) -> AnnData:
     and checksums in `uns`. Counts are checked to be non-negative integers.
     Cache is disabled because the output depends on what the store holds, not
     only on the accession. Runs on `callus_library_env` (the Matrix Market
-    file is decompressed and parsed in memory; see the PR for the peak).
+    file is decompressed and parsed in memory; peak 1.8 to 2.6 GiB).
     """
     if accession not in LIBRARIES:
         raise ValueError(f"Not a 14 dpf library of GSE341264: {accession}")
@@ -370,8 +372,6 @@ def _():
     libraries of the series, are outside this notebook. Input is GEO's Cell
     Ranger filtered matrices; the hemoglobin gene pattern is Seurat's usual
     `^Hb[^(p)]`, which the paper does not give.
-
-    The notebook code is MIT licensed; the paper and the data keep their own terms.
     """)
 
 
@@ -499,7 +499,16 @@ def _(comparison_table):
     _axis.set_ylabel("cells after QC")
     _axis.legend(frameon=False)
     _figure.tight_layout()
-    mo.mpl.interactive(_figure)
+    mo.vstack(
+        [
+            mo.md(
+                "### Cells kept per library\n\nEach pair of bars is one library: the "
+                "paper's post-QC count beside this run's, from the table above. Bars "
+                "of equal height mean the filters kept the same number of cells."
+            ),
+            mo.mpl.interactive(_figure),
+        ]
+    )
 
 
 @app.cell
@@ -527,6 +536,11 @@ def _(result_assets):
         terms; each of the 15 files is pinned by size and SHA256 in this
         notebook and recorded, with its URL, in the stored raw assets.
 
+        **Reference.** The authors' Cell Ranger v8.0.1 counts, against mouse
+        [GRCm39 (mm39)](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000001635.27/)
+        with a tdTomato-WPRE reporter sequence added (`mm39_tdTomato-wpre`, as
+        the GEO sample records describe it). Nothing is realigned here.
+
         **Authors' code.** The paper reports no original code, so none was
         used; the methods are implemented from its text.
 
@@ -534,7 +548,13 @@ def _(result_assets):
         authors. Subset: the five 14 dpf libraries, all cells, the paper's
         filters only. Filtered assets: {_outputs}.
 
-        **Versions.** {_versions}. Image: `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+        **Tools.** [Stargazer](https://github.com/StargazerBio/stargazer),
+        [Flyte](https://flyte.org), [scanpy](https://scanpy.readthedocs.io) and
+        [anndata](https://anndata.readthedocs.io). Versions: {_versions}.
+        Image: `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+
+        **License.** This notebook's code is MIT licensed; the paper and the
+        data keep their own terms.
         """
     )
 
