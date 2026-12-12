@@ -550,23 +550,20 @@ def _(result):
                 "These are diagnostics, not an accuracy estimate."
             ),
             mo.image(_png.getvalue()),
-            mo.md("## Comparison with the paper"),
+            mo.md(
+                "## Comparison with the paper\nThe SNP count has no counterpart in the "
+                "paper, whose 6,912,813 SNPs (p. 15, Table S3) are the union over 363 "
+                "accessions genome-wide. Depth is the same quantity, taken here after "
+                "duplicate removal."
+            ),
             mo.ui.table(
                 [
-                    {
-                        "quantity": "Biallelic SNPs",
-                        "paper": "6,912,813 across 363 accessions (p. 15, Table S3)",
-                        "this notebook": f"{_summary['sites']:,} in 1 Mb of one accession",
-                        "reading": "Not comparable: one accession carries only its own "
-                        "differences from the reference, while the paper's count is the "
-                        "union over 363, and 1 Mb is not a genome-wide mean.",
-                    },
                     {
                         "quantity": "Mean sequencing depth",
                         "paper": "6.59 to 12.69x per accession (p. 15, Table S2)",
                         "this notebook": f"{_qc['mean_depth_full_reference']:.1f}x",
-                        "reading": "Same quantity, taken here over the whole reference "
-                        "after duplicate removal; one accession cannot reproduce a range.",
+                        "reading": "Within the paper's range; one accession cannot "
+                        "reproduce the range itself.",
                     },
                 ],
                 selection=None,
@@ -609,8 +606,15 @@ def _():
 
     **Versions.** Stargazer SDK `{_md.version("stargazer-bio")}`, notebook image
     `{_os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`; the tools of
-    the task image are pinned in the script header (GATK 4.2.5.0, BWA 0.7.19,
-    samtools 1.21, sambamba 1.0.1, bcftools 1.21, fastp 0.23.4).
+    the task image are pinned in the script header:
+    [GATK](https://gatk.broadinstitute.org) 4.2.5.0,
+    [BWA](https://github.com/lh3/bwa) 0.7.19,
+    [samtools and bcftools](https://www.htslib.org) 1.21,
+    [sambamba](https://github.com/biod/sambamba) 1.0.1 and
+    [fastp](https://github.com/OpenGene/fastp) 0.23.4.
+
+    **License.** This notebook's code is MIT licensed; the paper, the authors' code
+    and the data keep their own terms.
     """)
 
 
