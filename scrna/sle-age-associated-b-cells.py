@@ -29,6 +29,7 @@ with app.setup:
     import gzip
     import importlib.metadata
     import json
+    import os
     import resource
     import tarfile
     from pathlib import Path
@@ -293,7 +294,7 @@ async def assemble_bcell_cohort(
 @app.function
 @embed_env.task(cache="auto")
 async def embed_bcells(featured: AnnData) -> AnnData:
-    """Embed cells: PCA, Harmony correction by donor, neighbours and UMAP.
+    """Embed cells: PCA, Harmony correction by donor and neighbours.
 
     Harmony replaces the paper's Seurat integration; only the embedding is
     corrected, so marker tests read uncorrected expression. Up to 45 PCs,
@@ -317,7 +318,6 @@ async def embed_bcells(featured: AnnData) -> AnnData:
         use_rep="X_pca_harmony",
         random_state=SEED,
     )
-    sc.tl.umap(counts, random_state=SEED)
     path = temp_dir() / "sle-bcells-embedded.h5ad"
     counts.write_h5ad(path)
     asset = await AnnData.store(
@@ -334,7 +334,7 @@ async def embed_bcells(featured: AnnData) -> AnnData:
 
 
 @app.function
-@flow_env.task(cache="auto")
+@flow_env.task(cache="disable")
 async def map_bcells(cohort: AnnData, resolution: float) -> AnnData:
     """The mapping chain shared by both passes, as one workflow.
 
@@ -342,7 +342,8 @@ async def map_bcells(cohort: AnnData, resolution: float) -> AnnData:
     `embed_bcells` -> `cluster` (Leiden at `resolution`) -> `find_markers`.
     Input is a `qc_filtered` AnnData of raw counts; output has Leiden labels
     and ranked markers. It only orchestrates, so it stays small; the SDK tasks
-    run on `scrna_env`.
+    run on `scrna_env`. Its cache is disabled: a cached parent would return its
+    old result after an edit to a step it calls.
     """
     normalized = await normalize(adata=cohort)
     featured = await select_features(
@@ -444,7 +445,7 @@ async def analyze_abc(cell_cap: int = DEFAULT_CELL_CAP) -> AnnData:
     project's quota) -> `assemble_bcell_cohort` -> `map_bcells` at 1.2, the
     paper's global resolution -> `select_abc_cells` -> `map_bcells` at 0.5.
     The parent resolves inputs from the store by name, so its cache is
-    disabled; its children are cached on their own inputs.
+    disabled; the steps that compute are cached on their own inputs.
     """
     gate = asyncio.Semaphore(3)
 
@@ -521,24 +522,17 @@ def _():
     where = run_location()
     run_button = mo.ui.run_button(label="Run the six-donor analysis")
     headless_run = bool(mo.cli_args().get("run-name"))
-    mo.vstack(
-        [
-            where,
-            run_button,
-        ]
-    )
+    mo.vstack([where, run_button])
     return headless_run, run_button, where
 
 
 @app.cell
 async def _(headless_run, run_button, where):
-    """Submit the whole analysis and wait for the reclustered ABC candidates.
+    """Submit `analyze_abc`, the one task this notebook submits, and wait for it.
 
-    `analyze_abc` is the one Flyte task this notebook submits; it calls the
-    others itself. `dispatch` submits it: on the cluster it keys the run on
-    the task and this file's code, so re-running this cell attaches to the
-    run in flight or done, and recovers a failed one. With `--run-name` it
-    attaches to that finished run instead.
+    On the cluster `dispatch` keys the run on the task and this file's code,
+    so re-running this cell attaches to the run in flight or done, and
+    recovers a failed one. With `--run-name` it attaches to that run instead.
     """
     mo.stop(
         not (run_button.value or headless_run),
@@ -554,52 +548,67 @@ async def _(headless_run, run_button, where):
 
 @app.cell
 def _(abc_ad):
-    """The result: which group leads each marker, and which donors make that group up.
+    """The result: the paper's subcluster counts against this run, then the marker leaders.
 
-    Each row is one marker. `leading group` is the reclustered ABC-candidate
-    Leiden group in which the largest share of cells express it; `donor
-    makeup` is that group's cells by donor. A group that is nearly one donor may
-    reflect that donor, not a shared state. The paper's values are cited to the
-    PDF page of bioRxiv v1; its text and legends give no cell or cluster counts
-    for the human data, so only the claim is compared.
+    Both tables are computed from the reclustered ABC-candidate Leiden groups.
+    `donor makeup` is the leading group's cells by donor: a group that is
+    nearly one donor may reflect that donor, not a shared state.
     """
     leaders = marker_leaders(abc_ad)
     _audit = pd.DataFrame(json.loads(abc_ad.uns["audit_json"]))
     _selection = pd.DataFrame(json.loads(abc_ad.uns["selection_json"]))
     _sizes = abc_ad.obs.groupby("leiden", observed=True).size()
+    _is_hc = abc_ad.obs["condition"].astype(str).eq("HC")
+    _only_sle = int((~_is_hc.groupby(abc_ad.obs["leiden"], observed=True).any()).sum())
+    comparison = pd.DataFrame(
+        {
+            "quantity": ["ABC subclusters", "Subclusters found only in SLE donors"],
+            "paper": [3, 2],
+            "source": ["p. 11; Fig. 1D", "p. 11; Fig. 1B"],
+            "this run": [len(_sizes), _only_sle],
+        }
+    )
     mo.vstack(
         [
             mo.md(
                 f"""
-                ## Marker leaders against the paper
+                ## The paper against this run
 
-                **The paper:** three ABC subsets marked by CD68, NKG7 and AREG
-                (Abstract, p. 2; Fig. 1B-D, p. 48), co-expressed in the ABC cluster at
-                varying levels (Results 3.1, pp. 11-12).
-
-                **This run:** {int(_audit["input_cells"].sum()):,} input cells,
+                The paper marks three ABC subsets by CD68, NKG7 and AREG
+                (Abstract, p. 2; Fig. 1B-D, p. 48) and gives no cell counts for
+                the human data. This run does not force three groups, so the
+                counts can differ. A single HC cell keeps a group out of the
+                SLE-only count, where the paper reads it from a UMAP. The cap ({DEFAULT_CELL_CAP:,} cells per donor
+                at most, not proportional to donor size), each group's donor
+                makeup and the deviations below can all move them.
+                """
+            ),
+            mo.ui.table(comparison, selection=None),
+            mo.md(
+                f"""
+                {int(_audit["input_cells"].sum()):,} input cells,
                 {int(_audit["after_paper_numeric_qc"].sum()):,} pass QC,
                 {int(_audit["selected_cells"].sum()):,} kept after the cap.
                 {len(abc_ad):,} ABC candidates (from
                 {int(_selection["abc_candidate"].sum())} of {len(_selection)} global
                 clusters, selected without CD68/NKG7/AREG) fall into
-                **{len(_sizes)}** Leiden groups at resolution 0.5
-                ({", ".join(f"{k}: {v:,}" for k, v in _sizes.items())} cells); the notebook
-                does not force three.
+                {len(_sizes)} Leiden groups
+                ({", ".join(f"{k}: {v:,}" for k, v in _sizes.items())} cells).
+
+                ### Marker leaders
                 """
             ),
             mo.ui.table(leaders, selection=None),
             mo.md("""
-            **Fidelity.** The paper's Methods 2.1 (p. 5) cite GSE163121 for the
-            human data, while its Data Availability statement (p. 46) lists
-            GSE156751, an expression array; this notebook uses GSE163121. The
-            paper does not say which accession holds which donor, so that mapping
-            is this notebook's own. Other deviations that can move the headline:
-            Harmony replaces Seurat anchors and Leiden replaces Louvain; resolution
-            0.5 for the ABC subclustering is this notebook's choice, since the
-            paper does not describe it; ABC candidates are picked by an exploratory
-            marker gate, not the authors' labels; and the haemoglobin QC bound is
-            read as a percentage. Cells from one donor are not replicates.
+            **Deviations.** Methods 2.1 (p. 5) cite GSE163121 for the human data,
+            while the Data Availability statement (p. 46) lists GSE156751, an
+            expression array; this notebook uses GSE163121, and the paper does
+            not say which accession holds which donor. Harmony replaces Seurat
+            anchors and Leiden replaces Louvain; resolution 0.5 for the ABC
+            subclustering is this notebook's choice; ABC candidates come from an
+            exploratory marker gate, not the authors' labels; and the haemoglobin
+            QC bound is read as a percentage. Cells from one donor are not
+            replicates.
             """),
         ]
     )
@@ -607,17 +616,21 @@ def _(abc_ad):
 
 @app.cell
 def _():
-    """Attribution: the paper, the data, the tools, and what this reanalysis is and is not."""
+    """Attribution: the paper, the data, the reference, the tools and the licence."""
     _versions = {p: importlib.metadata.version(p) for p in TOOL_VERSIONS}
     mo.md(f"""
     ## Attribution
 
-    **Paper reanalysed.** Stylianakis E., Bissinger C., Weinmann-Menke J.,
-    Hövelmeyer N. *Single cell mapping reveals phenotypic, immunometabolic and
-    functional heterogeneity among age-associated B cells in systemic lupus
-    erythematosus and aging.* bioRxiv, v1, 26 November 2026,
+    **Paper.** Stylianakis E., Bissinger C., Weinmann-Menke J., Hövelmeyer N.
+    *Single cell mapping reveals phenotypic, immunometabolic and functional
+    heterogeneity among age-associated B cells in systemic lupus erythematosus
+    and aging.* bioRxiv, v1, 26 November 2026,
     [doi:10.64898/2026.11.23.767014](https://doi.org/10.64898/2026.11.23.767014),
     CC-BY-NC-ND 4.0. None of its figures or text is reproduced.
+
+    **Authors' code.** The paper's Data Availability statement (p. 46) leaves
+    the DOI of its data and analysis files blank, so no code was available to
+    use; the methods are implemented from its text.
 
     **Data.** Human B-cell-enriched 10x libraries from
     [GSE163121](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE163121)
@@ -627,13 +640,26 @@ def _():
     terms. Each file's size and sha256 are pinned in this notebook and checked
     on download.
 
-    **What this is.** An independent reanalysis, not endorsed by the authors,
-    reimplemented from the methods text with none of their code: six donors, at
-    most {DEFAULT_CELL_CAP:,} retained cells each. **Software:**
-    {", ".join(f"{k} {v}" for k, v in _versions.items())}; tasks run on images
-    built from this file's header. Notebook code follows the repository license.
+    **Reference.** The depositors' own counts; nothing is realigned here.
+    GSE163121 was demultiplexed with Cell Ranger 2.2.0 (`mkfastq`) and aligned
+    to GRCh38, the genome 10x Genomics supplies
+    ([GSM4972213](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM4972213)).
+    GSE242615 was processed with Cell Ranger v3.1.1 against GRCh37 (hg19)
+    annotation v1.2.0
+    ([GSM7766340](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM7766340)).
+
+    **This notebook** is an independent reanalysis, not endorsed by the authors.
+
+    **Tools.** [Stargazer](https://github.com/StargazerBio/stargazer),
+    [Flyte](https://flyte.org), [scanpy](https://scanpy.readthedocs.io),
+    [harmonypy](https://github.com/slowkow/harmonypy) and
+    [anndata](https://anndata.readthedocs.io). Versions:
+    {", ".join(f"{k} {v}" for k, v in _versions.items())}. Image:
+    `{os.environ.get("STARGAZER_NOTEBOOK_IMAGE", "not a hosted pod")}`.
+
+    **License.** This notebook's code is MIT licensed; the paper and the data
+    keep their own terms.
     """)
-    return
 
 
 if __name__ == "__main__":
