@@ -2,6 +2,8 @@
 
 Pipeline notebooks for [Stargazer](https://github.com/StargazerBio/stargazer): parameterized [marimo](https://marimo.io/) notebooks that run a full analysis on data from your asset graph. Stargazer's own pipelines live here beside everyone else's.
 
+![The clustering pipeline running on the cluster](media/clustering-pipeline.gif)
+
 | Notebook | What it does |
 |---|---|
 | [`scrna/clustering-pipeline`](scrna/clustering-pipeline.py) | scRNA-seq: parallel per-sample preprocessing, then interactive Leiden clustering with side-by-side UMAPs and marker genes |
