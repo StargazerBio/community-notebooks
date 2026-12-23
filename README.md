@@ -4,6 +4,8 @@ Pipeline notebooks for [Stargazer](https://github.com/StargazerBio/stargazer): p
 
 ![The clustering pipeline running on the cluster](media/clustering-pipeline.gif)
 
+A few of them:
+
 | Notebook | What it does |
 |---|---|
 | [`scrna/clustering-pipeline`](scrna/clustering-pipeline.py) | scRNA-seq: parallel per-sample preprocessing, then interactive Leiden clustering with side-by-side UMAPs and marker genes |
@@ -21,7 +23,7 @@ curl -LO https://raw.githubusercontent.com/StargazerBio/community-notebooks/main
 docker run -p 8080:8080 -v "$PWD":/workspace ghcr.io/stargazerbio/stargazer
 ```
 
-and open `short-variant-discovery.py` from marimo's file explorer. Each notebook fetches its demo inputs when your graph has none.
+and open `short-variant-discovery.py` from marimo's file explorer. `short-variant-discovery` fetches its demo inputs when your graph has none. Not every notebook does: some need reads or variants already in your graph.
 
 ## Layout
 
@@ -41,7 +43,7 @@ One file per notebook, by topic: `<domain>/<slug>.py`, both lowercase kebab-case
 
 Publish a notebook from its tile on your Stargazer dashboard: give it a name and a domain, and it's committed here as yours. Republishing commits the new version; unpublishing deletes it, though its history stays in the repo. You can also open a PR adding a notebook by hand.
 
-CI checks the layout above on every push and PR.
+CI checks the layout above on every PR and every push to `main`.
 
 ## Licence
 
