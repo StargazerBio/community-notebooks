@@ -41,7 +41,7 @@ One file per notebook, by topic: `<domain>/<slug>.py`, both lowercase kebab-case
 
 Publish a notebook from its tile on your Stargazer dashboard: give it a name and a domain, and it's committed here as yours. Republishing commits the new version; unpublishing deletes it, though its history stays in the repo. You can also open a PR adding a notebook by hand.
 
-Before publishing, pin what the notebook runs on: an exact `stargazer-bio` release in its header, and an image digest on every task environment it uses, the SDK's included. [Where Your Code Runs](https://github.com/StargazerBio/stargazer/blob/main/docs/guides/where-your-code-runs.md#pinning-a-published-notebook) has the steps.
+Once your notebook is final, we encourage you to pin what it runs on: an exact `stargazer-bio` release in its header, and an image digest on every task environment it uses, the SDK's included. [Where Your Code Runs](https://github.com/StargazerBio/stargazer/blob/main/docs/guides/where-your-code-runs.md#pinning-a-published-notebook) has the steps.
 
 CI checks the layout above on every push and PR.
 
