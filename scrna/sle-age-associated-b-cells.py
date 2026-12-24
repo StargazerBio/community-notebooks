@@ -1,16 +1,14 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "anndata==0.13.4", "flyte", "harmonypy==2.1.0", "igraph==1.0.0", "marimo",
+#   "anndata==0.13.4", "flyte==2.15.0", "harmonypy==2.1.0", "igraph==1.0.0",
+#   "marimo==0.26.1",
 #   "matplotlib==3.11.2", "numpy==2.5.5", "pandas==3.1.1", "scanpy==1.13.0",
-#   "scikit-image==0.26.0", "scipy==1.18.1", "stargazer-bio>=2026.12.10",
+#   "scikit-image==0.26.0", "scipy==1.18.1", "stargazer-bio==2026.12.10",
 # ]
 #
 # [tool.pixi.dependencies]
 # python = "3.14.*"
-#
-# [tool.pixi.pypi-dependencies]
-# stargazer-bio = { path = "/stargazer" }
 #
 # [tool.stargazer]
 # owners = ["maintainers"]
@@ -45,7 +43,6 @@ with app.setup:
     from scipy.io import mmread
     from stargazer import AnnData
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS
-    from stargazer.images import notebook_image
     from stargazer.notebooks.ui import dispatch, run_location
     from stargazer.tasks.scrna import (
         cluster,
@@ -68,14 +65,22 @@ with app.setup:
         "Six human donors: do CD68, NKG7 and AREG each lead a distinct ABC group?"
     )
 
-    # Every notebook-defined task runs on this notebook's image (its header,
-    # then the SDK). Resources are per environment, so each resource class is a
+    # Images are pinned by digest, both built with stargazer-bio 2026.12.10: the
+    # SDK's scRNA-seq tasks run on `scrna_env`'s, every notebook-defined task on
+    # `abc_env`'s. Resources are per environment, so each resource class is a
     # clone: the orchestrators wait on children and stay small; the work tasks
     # are sized from peaks measured on the default subset (their `[resources]`
-    # log line). The SDK tasks they call run on `scrna_env`.
+    # log line).
+    scrna_env.image = flyte.Image.from_base(
+        "ghcr.io/stargazerbio/stargazer-scrna"
+        "@sha256:2763ab393db6f7dc98761b676c952a1b937e3925a92a7ad584cdf2019af43974"
+    )
     abc_env = flyte.TaskEnvironment(
         name="sle-abc",
-        image=notebook_image(__file__, "stargazer-sle-abc"),
+        image=flyte.Image.from_base(
+            "791359099513.dkr.ecr.us-west-2.amazonaws.com/union/stargazerbio"
+            "@sha256:9942c3d556fcd94c6bf4143aa4915ed6513be74b7c81216413eb8d4064e8c2e1"
+        ),
         resources=flyte.Resources(cpu=1, memory="1Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,

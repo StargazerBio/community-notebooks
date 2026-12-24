@@ -1,15 +1,12 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "stargazer-bio>=2026.12.10", "marimo==0.26.1", "flyte==2.15.0",
+#   "stargazer-bio==2026.12.10", "marimo==0.26.1", "flyte==2.15.0",
 #   "anndata==0.13.5", "numpy==2.5.5", "pandas==3.1.2", "scipy==1.18.1",
 # ]
 #
 # [tool.pixi.dependencies]
 # python = "3.14.*"
-#
-# [tool.pixi.pypi-dependencies]
-# stargazer-bio = { path = "/stargazer" }
 #
 # [tool.stargazer]
 # owners = ["maintainers"]
@@ -39,7 +36,6 @@ with app.setup:
     from scipy.io import mmread
     from stargazer import AnnData
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS, logger
-    from stargazer.images import notebook_image
     from stargazer.notebooks.ui import dispatch, run_location
     from stargazer.utils import temp_dir
     from stargazer.utils.fetch import RemoteFile, fetch_remote, geo_supplementary_url
@@ -49,13 +45,16 @@ with app.setup:
         "Cells per library after the paper's QC, TB and diabetes-TB lungs."
     )
 
-    # Every pod imports this notebook from the image built from the header
-    # above. Memory is the peak resident set measured on the tenant (library
+    # Every pod imports this notebook on one image, pinned by digest and built
+    # with stargazer-bio 2026.12.10. Memory is the peak resident set measured on the tenant (library
     # 739 MiB, QC 669 MiB) with headroom. CPU was measured locally on the
     # larger library: the GEO download averages 0.1 core, parsing and storing
     # 1.2, QC 1.0, so one CPU serves. The run task only waits on other pods,
     # so it stays small.
-    tb_image = notebook_image(__file__, "stargazer-diabetes-tb")
+    tb_image = flyte.Image.from_base(
+        "791359099513.dkr.ecr.us-west-2.amazonaws.com/union/stargazerbio"
+        "@sha256:683d0ac3cc51649e1dcda1f7a7eee7da2d8ade8a76f8810f5d02786c627c864c"
+    )
     tb_library_env = flyte.TaskEnvironment(
         name="diabetes-tb-library",
         image=tb_image,

@@ -1,9 +1,9 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "flyte",
-#   "marimo",
-#   "stargazer-bio>=2026.12.10",
+#   "flyte==2.15.0",
+#   "marimo==0.26.1",
+#   "stargazer-bio==2026.12.10",
 #   "matplotlib==3.11.2",
 # ]
 #
@@ -19,9 +19,6 @@
 # sambamba = "==1.0.1"
 # bcftools = "==1.21"
 # fastp = "==0.23.4"
-#
-# [tool.pixi.pypi-dependencies]
-# stargazer-bio = { path = "/stargazer" }
 #
 # [tool.stargazer]
 # owners = ["maintainers"]
@@ -60,7 +57,6 @@ with app.setup:
         VariantsIndex,
     )
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS, logger
-    from stargazer.images import notebook_image
     from stargazer.notebooks import notebook_env
     from stargazer.notebooks.ui import dispatch, run_location
     from stargazer.utils import run, temp_dir
@@ -73,12 +69,15 @@ with app.setup:
     main_env = notebook_env.clone_with(
         name="notebook", resources=flyte.Resources(cpu=2, memory="4Gi")
     )
-    # One image, built from this notebook's header, and one environment per
-    # resource class, so the orchestrating parent stays small while its
+    # One image, pinned by digest and built from this notebook's header with
+    # stargazer-bio 2026.12.10, and one environment per resource class, so the orchestrating parent stays small while its
     # children are sized to the work they do.
     tepary_env = flyte.TaskEnvironment(
         name="tepary",
-        image=notebook_image(__file__, "stargazer-tepary"),
+        image=flyte.Image.from_base(
+            "791359099513.dkr.ecr.us-west-2.amazonaws.com/union/stargazerbio"
+            "@sha256:506b3d7f0aa2e007804f53d9357bc5aaf0718c5f04085587d7e6aba2fb06470d"
+        ),
         resources=flyte.Resources(cpu=2, memory="4Gi", disk="30Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,

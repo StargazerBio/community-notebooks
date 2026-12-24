@@ -1,16 +1,13 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "stargazer-bio>=2026.12.10", "marimo==0.26.1", "flyte==2.15.0",
+#   "stargazer-bio==2026.12.10", "marimo==0.26.1", "flyte==2.15.0",
 #   "scanpy==1.13.0", "anndata==0.13.4", "numpy==2.5.5",
 #   "pandas==3.1.1", "matplotlib==3.11.2",
 # ]
 #
 # [tool.pixi.dependencies]
 # python = "3.14.*"
-#
-# [tool.pixi.pypi-dependencies]
-# stargazer-bio = { path = "/stargazer" }
 #
 # [tool.stargazer]
 # owners = ["maintainers"]
@@ -39,7 +36,6 @@ with app.setup:
     import scanpy as sc
     from stargazer import AnnData
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS, logger
-    from stargazer.images import notebook_image
     from stargazer.notebooks.ui import dispatch, run_location
     from stargazer.utils import temp_dir
     from stargazer.utils.fetch import RemoteFile, fetch_remote, geo_supplementary_url
@@ -47,13 +43,16 @@ with app.setup:
     main_name = "Cx3cr1 fracture callus"
     main_description = "Cells per library after the paper's QC, five 14 dpf calluses."
 
-    # Every pod imports this notebook from the image built from the header
-    # above. Memory is the peak resident set measured on the tenant (library
+    # Every pod imports this notebook on one image, pinned by digest and built
+    # with stargazer-bio 2026.12.10. Memory is the peak resident set measured on the tenant (library
     # 1.8 to 2.6 GiB, QC 1.0 to 1.4 GiB) with headroom. CPU was measured
     # locally on the largest library: the GEO download averages 0.1 core,
     # parsing and storing 1.1, QC 0.9, so one CPU serves. The run task only
     # waits on other pods, so it stays small.
-    callus_image = notebook_image(__file__, "stargazer-cx3cr1-callus")
+    callus_image = flyte.Image.from_base(
+        "791359099513.dkr.ecr.us-west-2.amazonaws.com/union/stargazerbio"
+        "@sha256:1cc2323770b140381808ba5ff16f35b0f5a7da1b4254d944597096cf79e76871"
+    )
     callus_library_env = flyte.TaskEnvironment(
         name="cx3cr1-callus-library",
         image=callus_image,

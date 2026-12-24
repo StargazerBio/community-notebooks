@@ -1,21 +1,18 @@
 # /// script
 # requires-python = ">=3.14"
 # dependencies = [
-#   "flyte",
-#   "igraph",
-#   "marimo",
-#   "matplotlib",
-#   "numpy",
-#   "scanpy",
-#   "scikit-image",
-#   "stargazer-bio",
+#   "flyte==2.15.0",
+#   "igraph==1.0.0",
+#   "marimo==0.26.1",
+#   "matplotlib==3.11.2",
+#   "numpy==2.5.5",
+#   "scanpy==1.13.0",
+#   "scikit-image==0.26.0",
+#   "stargazer-bio==2026.12.10",
 # ]
 #
 # [tool.pixi.dependencies]
 # python = "3.14.*"
-#
-# [tool.pixi.pypi-dependencies]
-# stargazer-bio = { path = "/stargazer" }
 #
 # [tool.stargazer]
 # # Who may republish or unpublish this notebook from the dashboard, as Union
@@ -43,7 +40,6 @@ with app.setup:
     import marimo as mo
     from stargazer import AnnData
     from stargazer.config import STARGAZER_ENV_VARS, STARGAZER_SECRETS
-    from stargazer.images import notebook_image
     from stargazer.tasks.scrna import (
         cluster,
         find_markers,
@@ -57,12 +53,19 @@ with app.setup:
     main_name = "scRNA-seq clustering"
     main_description = "Parallel preprocessing, then interactive Leiden clustering."
 
-    # A cluster pod imports this notebook to find its workflows, on an image
-    # built from the header above. The tasks they call run on scrna_env,
-    # which a cluster run deploys along with them.
+    # A cluster pod imports this notebook to find its workflows. The tasks they
+    # call run on scrna_env, which a cluster run deploys along with them. Both
+    # images are pinned by digest, built with stargazer-bio 2026.12.10.
+    scrna_env.image = flyte.Image.from_base(
+        "ghcr.io/stargazerbio/stargazer-scrna"
+        "@sha256:2763ab393db6f7dc98761b676c952a1b937e3925a92a7ad584cdf2019af43974"
+    )
     pipeline_env = flyte.TaskEnvironment(
         name="scrna_pipeline",
-        image=notebook_image(__file__, "stargazer-scrna-pipeline"),
+        image=flyte.Image.from_base(
+            "791359099513.dkr.ecr.us-west-2.amazonaws.com/union/stargazerbio"
+            "@sha256:083e606454ef81c5d7519488dd51738c661a46d1e5f978a732da3f2424352775"
+        ),
         resources=flyte.Resources(cpu=0.25, memory="512Mi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
