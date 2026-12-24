@@ -90,7 +90,7 @@ with app.setup:
     rice_env = flyte.TaskEnvironment(
         name="rice-rc",
         image=notebook_image(__file__, "stargazer-rice-rc"),
-        resources=flyte.Resources(cpu=2, memory="4Gi", disk="20Gi"),
+        resources=flyte.Resources(cpu=2, memory="2Gi", disk="20Gi"),
         env_vars=STARGAZER_ENV_VARS,
         secrets=STARGAZER_SECRETS,
     )
@@ -100,7 +100,7 @@ with app.setup:
     )
     window_env = rice_env.clone_with(
         name="rice-rc-window",
-        resources=flyte.Resources(cpu=2, memory="4Gi", disk="60Gi"),
+        resources=flyte.Resources(cpu=2, memory="2Gi", disk="60Gi"),
     )
     pipeline_env = rice_env.clone_with(
         name="rice-rc-pipeline",
@@ -108,12 +108,17 @@ with app.setup:
         depends_on=[rice_env, reads_env, window_env, gatk_env],
     )
     # Resources for the SDK tasks, set at each call: their defaults (1 to 6 GiB,
-    # no disk) fit the SDK's demo data, not a whole rice genome's reads.
-    INDEX_RESOURCES = flyte.Resources(cpu=2, memory="16Gi", disk="20Gi")
-    ALIGN_RESOURCES = flyte.Resources(cpu=4, memory="16Gi", disk="60Gi")
+    # no disk) fit the SDK's demo data, not a whole rice genome's reads. Memory
+    # here and above is sized from each step's peak anonymous memory on these
+    # inputs (BG058, the most reads): index 8.9 GiB, alignment 3.9, sort 3.1,
+    # HaplotypeCaller 2.7, window cut 1.3, joint calling and comparison 0.9.
+    # GATK's Java heap is a quarter of the limit, so sort (1.2 GiB live heap)
+    # and HaplotypeCaller (0.9) keep more headroom than the rest.
+    INDEX_RESOURCES = flyte.Resources(cpu=2, memory="12Gi", disk="20Gi")
+    ALIGN_RESOURCES = flyte.Resources(cpu=4, memory="6Gi", disk="60Gi")
     SORT_RESOURCES = flyte.Resources(cpu=2, memory="8Gi", disk="60Gi")
-    CALL_RESOURCES = flyte.Resources(cpu=2, memory="8Gi", disk="20Gi")
-    JOINT_RESOURCES = flyte.Resources(cpu=2, memory="8Gi", disk="20Gi")
+    CALL_RESOURCES = flyte.Resources(cpu=2, memory="6Gi", disk="20Gi")
+    JOINT_RESOURCES = flyte.Resources(cpu=2, memory="2Gi", disk="20Gi")
 
     BUILD = "IRGSP-1.0"
     CHROM = "7"
