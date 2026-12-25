@@ -7,6 +7,11 @@
 - A notebook's primary run is one parent workflow; its cells collect inputs and render stored outputs. It imports only public `stargazer` APIs. The conventions for tasks and workflows are the stargazer repo's (`AGENTS.md` and the `tasks-and-workflows` skill in `StargazerBio/stargazer`).
 - Repository CI may check layout, metadata and catalog structure without importing or executing notebooks or installing their scientific dependencies. Run its check before pushing: `uv run --no-project --with "pyyaml>=6,<7" python ci/check_layout.py`.
 
+## Skills
+
+- Skills for this repository go in `.agents/skills/<name>/SKILL.md`. It has none of its own yet; a skill here must serve every notebook, never a single one.
+- The ones used here are the stargazer repo's, in `.agents/skills/` of `StargazerBio/stargazer`: `tasks-and-workflows` for a notebook's tasks and workflows, and `verify-stargazer` for running it.
+
 ## Verifying a notebook
 
 - Keep verification within the notebook's own entry points. Record review evidence in its pull request rather than adding external notebook-specific tooling.
