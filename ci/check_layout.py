@@ -2,13 +2,15 @@
 
 Each notebook is `<domain>/<slug>.py`. Its setup block declares its dashboard
 tile as plain strings (`main_name`, `main_description`), and the
-`[tool.stargazer]` table in its script header names its `owners`. Its
+`[tool.stargazer]` table in its script header lists its `owners`. Its
 `main_name` is short enough for a dashboard to open it. Every
-catalog entry names an existing notebook at a full commit. Prints one line per problem and exits 1 if there are any.
+catalog entry names an existing notebook at a full commit, and no tracked file
+sits beside the notebooks. Prints one line per problem and exits 1 if there are any.
 """
 
 import ast
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -81,8 +83,18 @@ def notebook_problems(notebook: Path) -> list[str]:
         meta = stargazer_table(notebook)
     except tomllib.TOMLDecodeError as e:
         return [*problems, f"{notebook}: script header isn't valid TOML: {e}"]
-    if not meta.get("owners"):
-        problems.append(f"{notebook}: [tool.stargazer] names no owners")
+    # A dashboard decides who may write by membership in this list, which on a
+    # bare string would match any part of it.
+    owners = meta.get("owners")
+    if (
+        not isinstance(owners, list)
+        or not owners
+        or not all(isinstance(o, str) and o.strip() for o in owners)
+    ):
+        problems.append(
+            f"{notebook}: [tool.stargazer] owners must be a list of names, "
+            'such as ["maintainers"]'
+        )
     strings = setup_strings(notebook)
     for name in ("main_name", "main_description"):
         if not strings.get(name):
@@ -108,13 +120,33 @@ def catalog_problems(catalog: Path) -> list[str]:
     return problems
 
 
+def stray_problems(tracked: list[str]) -> list[str]:
+    """Tracked files that are neither a notebook nor the repo's own.
+
+    The repo's own are dotfiles, `ci/`, `media/` and files at the root that
+    aren't Python.
+    """
+    problems = []
+    for name in tracked:
+        path = Path(name)
+        top = path.parts[0]
+        if top.startswith(".") or (len(path.parts) > 1 and top in {"ci", "media"}):
+            continue
+        if len(path.parts) == (2 if path.suffix == ".py" else 1):
+            continue
+        problems.append(f"{name}: a notebook is one file, <domain>/<slug>.py")
+    return problems
+
+
 def main() -> int:
     """Check every notebook and the catalog; print the problems, return the exit code."""
     problems = []
     for notebook in notebooks():
         problems += notebook_problems(notebook)
-    for stray in sorted(Path().glob("*/*/**/*.py")):
-        problems.append(f"{stray}: a notebook is a file, <domain>/<slug>.py")
+    listing = subprocess.run(
+        ["git", "ls-files", "-z"], capture_output=True, text=True, check=True
+    )
+    problems += stray_problems(listing.stdout.split("\0")[:-1])
     problems += catalog_problems(Path("catalog.yaml"))
     for problem in problems:
         print(problem)
